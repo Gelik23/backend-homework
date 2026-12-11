@@ -1,0 +1,2 @@
+*/5 * * * * cd /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api && /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api/.venv/bin/python -m jobs.moderation_monitor >> /tmp/moderation_monitor_cron.log 2>&1
+0 3 * * * cd /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api && /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api/.venv/bin/python -m jobs.outbox_cleanup >> /tmp/moderation_outbox_cleanup_cron.log 2>&1

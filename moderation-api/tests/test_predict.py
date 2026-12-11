@@ -120,3 +120,25 @@ def test_missing_body():
 
     assert response.status_code == 400
     assert response.json()["detail"][0]["type"] == "missing"
+
+
+def test_predict_audit(advertisement, tmp_path, monkeypatch):
+    import json
+
+    path = tmp_path / "predictions.jsonl"
+    monkeypatch.setenv("PREDICTIONS_LOG_PATH", str(path))
+    response = client.post("/predict", json=advertisement)
+    assert response.status_code == 200
+    record = json.loads(path.read_text().strip())
+    assert record["item_id"] == advertisement["item_id"]
+    assert record["result"] is True
+    assert record["endpoint"] == "/predict"
+
+
+def test_audit_failure_does_not_change_response(advertisement, tmp_path, monkeypatch):
+    parent_file = tmp_path / "not_a_directory"
+    parent_file.write_text("occupied")
+    monkeypatch.setenv("PREDICTIONS_LOG_PATH", str(parent_file / "predictions.jsonl"))
+    response = client.post("/predict", json=advertisement)
+    assert response.status_code == 200
+    assert response.json() is True

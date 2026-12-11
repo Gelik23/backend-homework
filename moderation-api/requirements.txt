@@ -7,3 +7,4 @@ sqlparse==0.6.1
 PyYAML==6.0.3
 httpx==0.28.1
 anyio==4.16.0
+aiokafka==0.12.0

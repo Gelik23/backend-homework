@@ -1,9 +1,10 @@
 import logging
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from audit_log import write_prediction_audit
 from repository import ModerationPolicyRepository
 from schemas import Advertisement
 from service import ModerationService
@@ -28,9 +29,13 @@ async def validation_error(
     response_model=bool,
     responses={400: {}, "4XX": {}, 500: {}},
 )
-def predict(advertisement: Advertisement) -> bool:
+def predict(advertisement: Advertisement, background_tasks: BackgroundTasks) -> bool:
     try:
-        return moderation_service.predict_violation(advertisement)
+        result = moderation_service.predict_violation(advertisement)
+        background_tasks.add_task(
+            write_prediction_audit, advertisement.item_id, result, "/predict",
+        )
+        return result
     except Exception as exc:
         logger.exception(
             "Ошибка при предсказании для объявления %s", advertisement.item_id

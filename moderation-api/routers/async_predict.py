@@ -1,0 +1,43 @@
+import logging
+from typing import Annotated
+
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Path
+from pydantic import BeforeValidator
+
+from database import get_connection
+from repository import ModerationTaskRepository
+from schemas import AsyncPredictRequest, ModerationResultResponse, PendingModerationResponse
+
+router = APIRouter()
+logger = logging.getLogger(__name__)
+
+
+@router.post("/async_predict", response_model=PendingModerationResponse, status_code=202)
+async def async_predict(
+    request: AsyncPredictRequest,
+    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+) -> PendingModerationResponse:
+    try:
+        task_id = await ModerationTaskRepository(connection).create(request.item_id)
+    except Exception as exc:
+        logger.exception("Ошибка при создании задачи для объявления %s", request.item_id)
+        raise HTTPException(status_code=500, detail="Internal server error") from exc
+    if task_id is None:
+        raise HTTPException(status_code=404, detail="Advertisement not found")
+    return PendingModerationResponse(task_id=task_id)
+
+
+@router.get("/moderation_result/{task_id}", response_model=ModerationResultResponse)
+async def moderation_result(
+    task_id: Annotated[int, BeforeValidator(int), Path(gt=0, le=2147483647)],
+    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+) -> ModerationResultResponse:
+    try:
+        result = await ModerationTaskRepository(connection).get(task_id)
+    except Exception as exc:
+        logger.exception("Ошибка при чтении задачи %s", task_id)
+        raise HTTPException(status_code=500, detail="Internal server error") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Moderation task not found")
+    return ModerationResultResponse(**result)

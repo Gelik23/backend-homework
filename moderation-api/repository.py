@@ -1,4 +1,6 @@
 import asyncpg
+import json
+from uuid import uuid4
 
 from schemas import Advertisement
 
@@ -58,3 +60,42 @@ class AdvertisementRepository:
             item_id,
         )
         return Advertisement(**dict(row)) if row is not None else None
+
+
+class ModerationTaskRepository:
+    def __init__(self, connection: asyncpg.Connection) -> None:
+        self._connection = connection
+
+    async def create(self, item_id: int) -> int | None:
+        async with self._connection.transaction():
+            exists = await self._connection.fetchval(
+                "SELECT 1 FROM advertisements WHERE id = $1 FOR KEY SHARE", item_id,
+            )
+            if exists is None:
+                return None
+            row = await self._connection.fetchrow(
+                "INSERT INTO moderation_results (item_id) VALUES ($1) "
+                "RETURNING id, created_at",
+                item_id,
+            )
+            event_id = uuid4()
+            payload = {
+                "event_id": str(event_id),
+                "task_id": row["id"],
+                "item_id": item_id,
+                "created_at": row["created_at"].isoformat(),
+            }
+            await self._connection.execute(
+                "INSERT INTO outbox (event_id, topic, key, payload) "
+                "VALUES ($1, $2, $3, $4::jsonb)",
+                event_id, "moderation.requests", str(item_id), json.dumps(payload),
+            )
+            return row["id"]
+
+    async def get(self, task_id: int) -> dict | None:
+        row = await self._connection.fetchrow(
+            "SELECT id AS task_id, status, is_violation, error_message "
+            "FROM moderation_results WHERE id = $1",
+            task_id,
+        )
+        return dict(row) if row is not None else None
