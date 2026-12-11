@@ -10,8 +10,11 @@ from typing import Any
 from uuid import UUID
 
 import asyncpg
+import redis.asyncio as redis
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from redis.exceptions import RedisError
 
+from cache_storage import ModerationResultCache, redis_url
 from database import connection_options
 from repository import AdvertisementRepository
 from routers.predict import moderation_service
@@ -82,7 +85,10 @@ def decode_message(message: Any) -> dict[str, Any]:
     }
 
 
-async def process_event(pool: asyncpg.Pool, payload: dict[str, Any]) -> bool:
+async def process_event(
+    pool: asyncpg.Pool, payload: dict[str, Any],
+    cache: ModerationResultCache | None = None,
+) -> bool:
     try:
         async with pool.acquire() as connection:
             async with connection.transaction():
@@ -119,6 +125,13 @@ async def process_event(pool: asyncpg.Pool, payload: dict[str, Any]) -> bool:
                     "is_violation = $2, processed_at = now() WHERE id = $1",
                     payload["task_id"], prediction,
                 )
+                # The task row stays locked until commit. Clear pending cache
+                # while that lock is held so readers cannot refill it with old data.
+                if cache is not None:
+                    try:
+                        await cache.delete(payload["task_id"])
+                    except RedisError:
+                        logger.warning("Redis unavailable while invalidating task %s", payload["task_id"])
                 return True
     except (TemporaryModerationError, PermanentModerationError):
         raise
@@ -128,6 +141,7 @@ async def process_event(pool: asyncpg.Pool, payload: dict[str, Any]) -> bool:
 
 async def mark_failed(
     pool: asyncpg.Pool, event_id: UUID | None, task_id: int | None, error: Exception,
+    cache: ModerationResultCache | None = None,
 ) -> None:
     if task_id is None and event_id is None:
         return
@@ -146,6 +160,11 @@ async def mark_failed(
                     "WHERE id = $1 AND status = 'pending'",
                     task_id, f"{type(error).__name__}: {error}"[:1000],
                 )
+                if cache is not None:
+                    try:
+                        await cache.delete(task_id)
+                    except RedisError:
+                        logger.warning("Redis unavailable while invalidating failed task %s", task_id)
 
 
 def failure_identifiers(message: Any) -> tuple[UUID | None, int | None]:
@@ -167,10 +186,11 @@ def failure_identifiers(message: Any) -> tuple[UUID | None, int | None]:
 
 async def handle_message(
     message: Any, producer: AIOKafkaProducer, pool: asyncpg.Pool,
+    cache: ModerationResultCache | None = None,
 ) -> None:
     try:
         payload = decode_message(message)
-        await handle_with_retry(lambda: process_event(pool, payload))
+        await handle_with_retry(lambda: process_event(pool, payload, cache))
         return
     except RetryExhausted as exc:
         error, attempts = exc.cause, exc.attempts
@@ -193,7 +213,7 @@ async def handle_message(
         key=message.key,
     )
     event_id, task_id = failure_identifiers(message)
-    await mark_failed(pool, event_id, task_id, error)
+    await mark_failed(pool, event_id, task_id, error, cache)
 
 
 async def wait_for_shutdown(shutdown: asyncio.Event, timeout: float) -> None:
@@ -207,6 +227,10 @@ async def run_worker(shutdown: asyncio.Event | None = None) -> None:
     shutdown = shutdown or asyncio.Event()
     broker = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
     pool = await asyncpg.create_pool(min_size=0, **connection_options())
+    redis_client = redis.Redis.from_url(
+        redis_url(), decode_responses=True, socket_connect_timeout=1, socket_timeout=1,
+    )
+    cache = ModerationResultCache(redis_client)
     try:
         while not shutdown.is_set():
             producer = AIOKafkaProducer(bootstrap_servers=broker)
@@ -225,7 +249,7 @@ async def run_worker(shutdown: asyncio.Event | None = None) -> None:
                             # Finish and commit a message even if a signal arrives now.
                             while True:
                                 try:
-                                    await handle_message(message, producer, pool)
+                                    await handle_message(message, producer, pool, cache)
                                     await consumer.commit()
                                     break
                                 except asyncio.CancelledError:
@@ -247,6 +271,7 @@ async def run_worker(shutdown: asyncio.Event | None = None) -> None:
                     await producer.stop()
     finally:
         await pool.close()
+        await redis_client.aclose()
 
 
 async def main() -> None:

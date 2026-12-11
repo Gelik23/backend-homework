@@ -9,6 +9,7 @@ from jobs.outbox_cleanup import LOCK_KEY, cleanup
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_cleanup_removes_only_old_published_and_processed_rows(connection):
     old, recent, unpublished = uuid4(), uuid4(), uuid4()
     for event_id, published_at in (
@@ -42,6 +43,7 @@ async def test_cleanup_removes_only_old_published_and_processed_rows(connection)
     ) == 1
 
 
+@pytest.mark.integration
 async def test_cleanup_exits_immediately_if_another_session_holds_lock(connection):
     assert await connection.fetchval("SELECT pg_try_advisory_lock($1)", LOCK_KEY)
     other = await connect_db()

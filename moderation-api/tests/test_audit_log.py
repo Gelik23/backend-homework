@@ -5,6 +5,7 @@ import pytest
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_simple_predict_background_audit(db_client, item_id, tmp_path, monkeypatch):
     path = tmp_path / "predictions.jsonl"
     monkeypatch.setenv("PREDICTIONS_LOG_PATH", str(path))

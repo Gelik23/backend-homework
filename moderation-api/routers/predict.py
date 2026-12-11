@@ -29,9 +29,9 @@ async def validation_error(
     response_model=bool,
     responses={400: {}, "4XX": {}, 500: {}},
 )
-def predict(advertisement: Advertisement, background_tasks: BackgroundTasks) -> bool:
+async def predict(advertisement: Advertisement, background_tasks: BackgroundTasks) -> bool:
     try:
-        result = moderation_service.predict_violation(advertisement)
+        result = await moderation_service.predict_violation_with_delay(advertisement)
         background_tasks.add_task(
             write_prediction_audit, advertisement.item_id, result, "/predict",
         )

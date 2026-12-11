@@ -5,12 +5,20 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BeforeValidator
 
+from cache_storage import ModerationResultCache, get_result_cache
 from database import get_connection
 from repository import ModerationTaskRepository
 from schemas import AsyncPredictRequest, ModerationResultResponse, PendingModerationResponse
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+
+
+def get_result_repository(
+    cache: Annotated[ModerationResultCache, Depends(get_result_cache)],
+) -> ModerationTaskRepository:
+    # The repository connects to PostgreSQL only after a Redis miss.
+    return ModerationTaskRepository(cache=cache)
 
 
 @router.post("/async_predict", response_model=PendingModerationResponse, status_code=202)
@@ -31,10 +39,10 @@ async def async_predict(
 @router.get("/moderation_result/{task_id}", response_model=ModerationResultResponse)
 async def moderation_result(
     task_id: Annotated[int, BeforeValidator(int), Path(gt=0, le=2147483647)],
-    connection: Annotated[asyncpg.Connection, Depends(get_connection)],
+    repository: Annotated[ModerationTaskRepository, Depends(get_result_repository)],
 ) -> ModerationResultResponse:
     try:
-        result = await ModerationTaskRepository(connection).get(task_id)
+        result = await repository.get(task_id)
     except Exception as exc:
         logger.exception("Ошибка при чтении задачи %s", task_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc

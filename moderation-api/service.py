@@ -1,5 +1,12 @@
+import asyncio
+import random
+
 from repository import AdvertisementRepository, ModerationPolicyRepository
 from schemas import Advertisement
+
+
+async def model_delay() -> None:
+    await asyncio.sleep(random.uniform(0.1, 6.0))
 
 
 class ModerationService:
@@ -9,6 +16,10 @@ class ModerationService:
     def predict_violation(self, advertisement: Advertisement) -> bool:
         min_images = self._repository.get_min_images(advertisement.is_verified_seller)
         return advertisement.images_qty < min_images
+
+    async def predict_violation_with_delay(self, advertisement: Advertisement) -> bool:
+        await model_delay()
+        return self.predict_violation(advertisement)
 
 
 class AdvertisementNotFoundError(Exception):
@@ -26,4 +37,4 @@ class SimplePredictionService:
         advertisement = await self._repository.get_for_prediction(item_id)
         if advertisement is None:
             raise AdvertisementNotFoundError(item_id)
-        return self._moderation.predict_violation(advertisement)
+        return await self._moderation.predict_violation_with_delay(advertisement)

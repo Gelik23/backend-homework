@@ -7,6 +7,7 @@ from repository import ModerationTaskRepository
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_async_predict_creates_task_and_outbox(db_client, connection, item_id):
     response = await db_client.post("/async_predict", json={"item_id": item_id})
     assert response.status_code == 202
@@ -30,6 +31,7 @@ async def test_async_predict_creates_task_and_outbox(db_client, connection, item
     assert payload["created_at"]
 
 
+@pytest.mark.integration
 async def test_async_predict_missing_advertisement(db_client, connection):
     missing_id = 2147483647
     await connection.execute("DELETE FROM advertisements WHERE id = $1", missing_id)
@@ -41,6 +43,7 @@ async def test_async_predict_missing_advertisement(db_client, connection):
 @pytest.mark.parametrize("body", [{}, {"item_id": 0}, {"item_id": -1},
                                     {"item_id": 2147483648}, {"item_id": "1"},
                                     {"item_id": True}, {"item_id": 1.5}])
+@pytest.mark.integration
 async def test_async_predict_invalid_item_id(db_client, body):
     response = await db_client.post("/async_predict", json=body)
     assert response.status_code == 400
@@ -52,6 +55,7 @@ async def test_async_predict_invalid_item_id(db_client, body):
     ("completed", True, None),
     ("failed", None, "PermanentModerationError: missing advertisement"),
 ])
+@pytest.mark.integration
 async def test_moderation_result_statuses(
     db_client, connection, item_id, status, violation, error,
 ):
@@ -70,17 +74,20 @@ async def test_moderation_result_statuses(
     }
 
 
+@pytest.mark.integration
 async def test_moderation_result_missing(db_client):
     response = await db_client.get("/moderation_result/2147483647")
     assert response.status_code == 404
 
 
 @pytest.mark.parametrize("task_id", ["0", "-1", "2147483648", "abc", "1.5"])
+@pytest.mark.integration
 async def test_moderation_result_invalid_id(db_client, task_id):
     response = await db_client.get(f"/moderation_result/{task_id}")
     assert response.status_code == 400
 
 
+@pytest.mark.integration
 async def test_outbox_failure_rolls_back_task(db_client, connection, item_id):
     await connection.execute(
         """

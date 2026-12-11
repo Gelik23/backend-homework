@@ -33,17 +33,20 @@ async def make_message(connection, item_id):
     )
 
 
+@pytest.mark.integration
 async def test_duplicate_event_predicts_once(connection, item_id, monkeypatch):
     task_id, message = await make_message(connection, item_id)
     pool, producer = SingleConnectionPool(connection), AsyncMock()
+    cache = AsyncMock()
     spy = Mock(wraps=moderation_service.predict_violation)
     monkeypatch.setattr(moderation_service, "predict_violation", spy)
 
-    await worker.handle_message(message, producer, pool)
-    await worker.handle_message(message, producer, pool)
+    await worker.handle_message(message, producer, pool, cache)
+    await worker.handle_message(message, producer, pool, cache)
 
     spy.assert_called_once()
     producer.send_and_wait.assert_not_awaited()
+    cache.delete.assert_awaited_once_with(task_id)
     row = await connection.fetchrow(
         "SELECT status, is_violation FROM moderation_results WHERE id = $1", task_id,
     )
@@ -54,6 +57,7 @@ async def test_duplicate_event_predicts_once(connection, item_id, monkeypatch):
     ) == 1
 
 
+@pytest.mark.integration
 async def test_temporary_twice_then_success(connection, item_id, monkeypatch):
     task_id, message = await make_message(connection, item_id)
     predictor = Mock(side_effect=[TimeoutError(), TimeoutError(), True])
@@ -70,6 +74,7 @@ async def test_temporary_twice_then_success(connection, item_id, monkeypatch):
     ) == "completed"
 
 
+@pytest.mark.integration
 async def test_connection_interface_errors_are_retried(connection, item_id, monkeypatch):
     task_id, message = await make_message(connection, item_id)
 
@@ -98,6 +103,7 @@ async def test_connection_interface_errors_are_retried(connection, item_id, monk
     ) == "completed"
 
 
+@pytest.mark.integration
 async def test_permanent_error_goes_to_dlq_without_retry(
     connection, item_id, monkeypatch,
 ):
@@ -106,8 +112,9 @@ async def test_permanent_error_goes_to_dlq_without_retry(
     sleep = AsyncMock()
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
     producer = AsyncMock()
+    cache = AsyncMock()
 
-    await worker.handle_message(message, producer, SingleConnectionPool(connection))
+    await worker.handle_message(message, producer, SingleConnectionPool(connection), cache)
 
     sleep.assert_not_awaited()
     producer.send_and_wait.assert_awaited_once()
@@ -122,8 +129,10 @@ async def test_permanent_error_goes_to_dlq_without_retry(
     assert await connection.fetchval(
         "SELECT status FROM moderation_results WHERE id = $1", task_id,
     ) == "failed"
+    cache.delete.assert_awaited_once_with(task_id)
 
 
+@pytest.mark.integration
 async def test_exhausted_retries_go_to_dlq(connection, item_id, monkeypatch):
     task_id, message = await make_message(connection, item_id)
     predictor = Mock(side_effect=TimeoutError())

@@ -9,6 +9,7 @@ from repository import ModerationTaskRepository
 pytestmark = pytest.mark.anyio
 
 
+@pytest.mark.integration
 async def test_relay_publishes_only_unpublished(connection, item_id):
     repository = ModerationTaskRepository(connection)
     first = await repository.create(item_id)
@@ -32,6 +33,7 @@ async def test_relay_publishes_only_unpublished(connection, item_id):
     assert await publish_batch(connection, producer) == 0
 
 
+@pytest.mark.integration
 async def test_relay_does_not_mark_failed_send(connection, item_id):
     task_id = await ModerationTaskRepository(connection).create(item_id)
     producer = AsyncMock()

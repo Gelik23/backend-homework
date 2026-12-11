@@ -13,6 +13,7 @@ pytestmark = pytest.mark.anyio
     ("verified", "images_qty", "expected"),
     [(False, 0, True), (False, 1, False), (True, 0, False), (True, 1, False)],
 )
+@pytest.mark.integration
 async def test_simple_predict(db_client, connection, seller_id, item_id, verified, images_qty, expected):
     await connection.execute("UPDATE users SET is_verified = $1 WHERE id = $2", verified, seller_id)
     await connection.execute("UPDATE advertisements SET images_qty = $1 WHERE id = $2", images_qty, item_id)
@@ -28,6 +29,7 @@ async def test_simple_predict(db_client, connection, seller_id, item_id, verifie
 
 
 @pytest.mark.parametrize("value", [None, "", "abc", "true", "null", "1.5", "1.0", "1e2", "[]", "{}", "0", "-1", "2147483648"])
+@pytest.mark.integration
 async def test_invalid_item_id(db_client, value):
     params = {} if value is None else {"item_id": value}
     response = await db_client.post("/simple_predict", params=params)
@@ -41,6 +43,7 @@ async def test_invalid_item_id(db_client, value):
         assert error["type"] != "missing"
 
 
+@pytest.mark.integration
 async def test_json_body_does_not_replace_query(db_client):
     response = await db_client.post("/simple_predict", json={"item_id": 1})
     assert response.status_code == 400
@@ -48,6 +51,7 @@ async def test_json_body_does_not_replace_query(db_client):
 
 
 @pytest.mark.parametrize("item_id", [1, 2147483647])
+@pytest.mark.integration
 async def test_missing_advertisement(db_client, connection, item_id):
     # Отсутствие записи проверяется и на непустой пользовательской БД.
     async with connection.transaction():
@@ -57,6 +61,7 @@ async def test_missing_advertisement(db_client, connection, item_id):
     assert response.json() == {"detail": "Advertisement not found"}
 
 
+@pytest.mark.integration
 async def test_prediction_error(db_client, item_id, monkeypatch):
     def fail(_advertisement):
         raise RuntimeError("Private failure details")
@@ -66,6 +71,7 @@ async def test_prediction_error(db_client, item_id, monkeypatch):
     assert response.json() == {"detail": "Internal server error"}
 
 
+@pytest.mark.integration
 async def test_database_query_error(db_client, monkeypatch):
     monkeypatch.setattr(AdvertisementRepository, "get_for_prediction", AsyncMock(side_effect=RuntimeError("SQL failure")))
     response = await db_client.post("/simple_predict", params={"item_id": 1})

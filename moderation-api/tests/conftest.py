@@ -1,15 +1,25 @@
 import asyncpg
 import pytest
 from httpx import ASGITransport, AsyncClient
+from unittest.mock import AsyncMock
 
+import service
+from cache_storage import get_result_cache
 from database import get_connection
 from main import app
 from repository import AdvertisementRepository, UserRepository
+from routers.async_predict import get_result_repository
+from repository import ModerationTaskRepository
 
 
 @pytest.fixture
 def anyio_backend():
     return "asyncio"
+
+
+@pytest.fixture(autouse=True)
+def no_model_delay(monkeypatch):
+    monkeypatch.setattr(service, "model_delay", AsyncMock())
 
 
 @pytest.fixture
@@ -33,6 +43,8 @@ async def db_client(connection):
         yield connection
 
     app.dependency_overrides[get_connection] = override_connection
+    app.dependency_overrides[get_result_repository] = lambda: ModerationTaskRepository(connection)
+    app.dependency_overrides[get_result_cache] = lambda: None
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test",
@@ -40,6 +52,8 @@ async def db_client(connection):
             yield client
     finally:
         app.dependency_overrides.pop(get_connection, None)
+        app.dependency_overrides.pop(get_result_repository, None)
+        app.dependency_overrides.pop(get_result_cache, None)
 
 
 @pytest.fixture

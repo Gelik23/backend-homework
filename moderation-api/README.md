@@ -240,3 +240,43 @@ Console → Consumer Groups видно состояние `Stable`: партиц
 `processed_events` защищает от повторного предсказания. Если несколько relay
 одновременно публикуют задачи одного объявления, порядок их создания в БД
 не обязательно совпадёт с порядком публикации в Kafka.
+
+## ДЗ 5: Redis и закрытие объявлений
+
+Из папки `moderation-api` поднимите PostgreSQL, Redpanda и Redis и примените
+миграцию `V003`. После установки зависимостей сервис, relay и воркер запускаются
+теми же командами, что в разделе ДЗ 4.
+
+```sh
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install --no-deps -r requirements-pgmigrate.txt
+docker compose up -d --wait
+sh docker/redpanda/create_topics.sh
+pgmigrate -d db -t latest migrate
+fastapi dev
+```
+
+В другом терминале запустите `python -m jobs.outbox_relay`, в третьем —
+`python -m jobs.moderation_worker`. Адрес Redis по умолчанию
+`redis://localhost:6379/0`; его можно изменить переменной `REDIS_URL`.
+
+`GET /moderation_result/{task_id}` сначала читает Redis. При промахе репозиторий
+запрашивает PostgreSQL и сохраняет ответ в Redis. Статус `pending` хранится
+5 секунд, потому что скоро изменится; `completed` и `failed` — 1 час. Воркер
+удаляет ключ после записи результата, а `/close` удаляет ключи задач объявления
+при закрытии. TTL служит запасной защитой от устаревшей записи после сбоя.
+
+`POST /close?item_id=42` отмечает объявление закрытым и удаляет все его
+результаты модерации. Повторное закрытие существующего объявления допустимо.
+После закрытия `/simple_predict` и `/async_predict` возвращают 404 для этого
+`item_id`, а запросы удалённых результатов тоже возвращают 404.
+Оценка объявления в `/predict`, `/simple_predict` и воркере имитирует работу
+модели асинхронной случайной задержкой от 0,1 до 6 секунд.
+
+Тесты с PostgreSQL или Redis отмечены `integration`. Запуск по группам:
+
+```sh
+pytest -m integration
+pytest -m "not integration"
+```
