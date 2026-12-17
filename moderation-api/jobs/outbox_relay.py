@@ -67,4 +67,7 @@ async def run_relay() -> None:
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO)
-    asyncio.run(run_relay())
+    try:
+        asyncio.run(run_relay())
+    except KeyboardInterrupt:
+        pass

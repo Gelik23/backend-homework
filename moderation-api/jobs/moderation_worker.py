@@ -68,7 +68,10 @@ def decode_message(message: Any) -> dict[str, Any]:
         payload = json.loads(message.value)
         if not isinstance(payload, dict):
             raise ValueError("payload must be an object")
-        event_id = UUID(payload["event_id"])
+        event_id_value = payload["event_id"]
+        if not isinstance(event_id_value, str):
+            raise ValueError("event_id must be a UUID string")
+        event_id = UUID(event_id_value)
         task_id = payload["task_id"]
         item_id = payload["item_id"]
         if any(type(value) is not int or value < 1 or value > 2147483647
@@ -188,18 +191,29 @@ async def handle_message(
     message: Any, producer: AIOKafkaProducer, pool: asyncpg.Pool,
     cache: ModerationResultCache | None = None,
 ) -> None:
+    attempts = 0
+
+    async def attempt_processing(payload: dict[str, Any]) -> bool:
+        nonlocal attempts
+        attempts += 1
+        return await process_event(pool, payload, cache)
+
     try:
         payload = decode_message(message)
-        await handle_with_retry(lambda: process_event(pool, payload, cache))
+        await handle_with_retry(lambda: attempt_processing(payload))
         return
     except RetryExhausted as exc:
         error, attempts = exc.cause, exc.attempts
     except PermanentModerationError as exc:
-        error, attempts = exc, 1
+        error, attempts = exc, max(attempts, 1)
 
     logger.error("Задача ушла в DLQ после %s попыток: %s", attempts, error)
+    original_message = (
+        message.value.decode("utf-8", errors="replace")
+        if isinstance(message.value, bytes) else None
+    )
     dlq_payload = {
-        "original_message": message.value.decode("utf-8", errors="replace"),
+        "original_message": original_message,
         "error_type": type(error).__name__,
         "error_message": str(error),
         "attempts": attempts,

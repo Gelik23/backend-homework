@@ -216,6 +216,29 @@ python -m pytest -q
 работает, новый завершается сразу. В `jobs/crontab.example` добавлен запуск
 чистки каждый день в 03:00.
 
+Воспроизводимая проверка конкурентной блокировки (из папки `moderation-api`):
+первый сеанс имитирует уже работающую копию скрипта. Оставьте в нём открытым
+PostgreSQL и удерживайте тот же advisory lock, который берёт скрипт:
+
+```sh
+docker compose exec postgres psql -U postgres -d hw
+```
+
+```sql
+SELECT pg_try_advisory_lock(5570746319913697614); -- true
+```
+
+Пока сеанс открыт, во втором терминале запустите:
+
+```sh
+python -m jobs.outbox_cleanup
+```
+
+Скрипт сразу завершится с сообщением `Outbox cleanup is already running` и
+ничего не удалит. После проверки снимите замок в первом терминале командой
+`SELECT pg_advisory_unlock(5570746319913697614);`. Автоматическая проверка
+этого же случая: `pytest -q tests/test_outbox_cleanup.py::test_cleanup_exits_immediately_if_another_session_holds_lock`.
+
 Воркер обрабатывает `SIGTERM` и `SIGINT`: после сигнала он заканчивает текущее
 сообщение, подтверждает offset, закрывает Kafka consumer и producer и выходит
 с кодом 0. В ожидании новых сообщений выход занимает до одной секунды.
