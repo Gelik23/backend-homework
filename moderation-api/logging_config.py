@@ -42,10 +42,16 @@ def configure_logging(process: str) -> None:
         root.addHandler(handler)
     root.setLevel(logging.INFO)
     if process == "api":
-        # Uvicorn configures its own plain-text handlers before importing the
-        # application. Route server messages through the same JSON formatter.
-        for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):
+        # Route Uvicorn messages through the JSON formatter. An empty access
+        # handler list means --no-access-log was requested; preserve that.
+        for name in ("uvicorn", "uvicorn.error"):
             server_logger = logging.getLogger(name)
             server_logger.handlers.clear()
             server_logger.propagate = True
+        access_logger = logging.getLogger("uvicorn.access")
+        if access_logger.handlers:
+            access_logger.handlers.clear()
+            access_logger.propagate = True
+        else:
+            access_logger.propagate = False
     root._moderation_json_logging = True

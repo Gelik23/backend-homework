@@ -1,4 +1,7 @@
 import asyncio
+import os
+import subprocess
+import sys
 from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -24,6 +27,22 @@ from schemas import Advertisement
 
 def sample(name, labels=None):
     return REGISTRY.get_sample_value(name, labels=labels or {}) or 0
+
+
+@pytest.mark.parametrize("access_log", [False, True])
+def test_uvicorn_access_log_setting_is_preserved(tmp_path, access_log):
+    code = (
+        "import logging, uvicorn; "
+        f"uvicorn.Config('main:app', access_log={access_log}).configure_logging(); "
+        "from logging_config import configure_logging; "
+        "configure_logging('api'); "
+        "logging.getLogger('uvicorn.access').info('access test')"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code], check=True,
+        env={**os.environ, "LOG_DIR": str(tmp_path)},
+    )
+    assert ("access test" in (tmp_path / "api.jsonl").read_text()) is access_log
 
 
 def advertisement():
@@ -86,7 +105,10 @@ def test_redis_failure_does_not_break_simple_predict(monkeypatch):
         get_prediction=AsyncMock(side_effect=ConnectionError("offline")),
         set_prediction=AsyncMock(side_effect=ConnectionError("offline")),
     )
-    repository_mock = SimpleNamespace(get_for_prediction=AsyncMock(return_value=advertisement()))
+    repository_mock = SimpleNamespace(
+        get_for_prediction=AsyncMock(return_value=advertisement()),
+        cache_prediction_if_open=AsyncMock(side_effect=ConnectionError("offline")),
+    )
     app.dependency_overrides[get_result_cache] = lambda: cache
     app.dependency_overrides[get_prediction_repository] = lambda: repository_mock
     before = sample("cache_requests_total", {"result": "error"})

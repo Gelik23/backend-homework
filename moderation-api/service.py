@@ -135,6 +135,11 @@ class SimplePredictionService:
                 raise AdvertisementNotFoundError(item_id)
             return await predict_reserved(self._moderation, advertisement)
 
+    async def cache_prediction_if_open(
+        self, item_id: int, result: bool, cache: ModerationResultCache,
+    ) -> bool:
+        return await self._repository.cache_prediction_if_open(item_id, result, cache)
+
 
 class CachedSimplePredictionService:
     """Use Redis for repeat predictions and fall back to the model on cache failure."""
@@ -161,7 +166,10 @@ class CachedSimplePredictionService:
         result = await self._prediction.predict_violation(item_id)
         if self._cache is not None:
             try:
-                await self._cache.set_prediction(item_id, result)
+                if not await self._prediction.cache_prediction_if_open(
+                    item_id, result, self._cache,
+                ):
+                    raise AdvertisementNotFoundError(item_id)
             except RedisError:
                 logger.warning("Redis unavailable while caching prediction %s", item_id)
                 CACHE_REQUESTS.labels("error").inc()

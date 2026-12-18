@@ -69,6 +69,21 @@ class AdvertisementRepository:
         )
         return Advertisement(**dict(row)) if row is not None else None
 
+    async def cache_prediction_if_open(
+        self, item_id: int, result: bool, cache: ModerationResultCache,
+    ) -> bool:
+        async with self._connection.transaction():
+            # /close takes FOR UPDATE on this row. Hold FOR SHARE until the
+            # Redis write finishes so closing cannot delete before a late fill.
+            exists = await self._connection.fetchval(
+                "SELECT 1 FROM advertisements "
+                "WHERE id = $1 AND NOT is_closed FOR SHARE", item_id,
+            )
+            if exists is None:
+                return False
+            await cache.set_prediction(item_id, result)
+            return True
+
 
 class PooledAdvertisementRepository:
     """Fetches the row and releases the pool slot before the model runs."""
@@ -76,6 +91,14 @@ class PooledAdvertisementRepository:
     async def get_for_prediction(self, item_id: int) -> Advertisement | None:
         async with acquire_connection() as connection:
             return await AdvertisementRepository(connection).get_for_prediction(item_id)
+
+    async def cache_prediction_if_open(
+        self, item_id: int, result: bool, cache: ModerationResultCache,
+    ) -> bool:
+        async with acquire_connection() as connection:
+            return await AdvertisementRepository(connection).cache_prediction_if_open(
+                item_id, result, cache,
+            )
 
 
 class ModerationTaskRepository:

@@ -11,11 +11,16 @@ IDS = Path(__file__).resolve().parents[1] / "load" / "item_ids.json"
 
 async def main() -> None:
     ids = json.loads(IDS.read_text())
-    limit = asyncio.Semaphore(40)
+    # Stay below both the API database pool (10) and the model bulkhead (32).
+    limit = asyncio.Semaphore(8)
     async with httpx.AsyncClient(base_url="http://localhost:8000", timeout=5) as client:
         async def warm(item_id: int) -> None:
             async with limit:
-                response = await client.post("/simple_predict", params={"item_id": item_id})
+                for attempt in range(10):
+                    response = await client.post("/simple_predict", params={"item_id": item_id})
+                    if response.status_code != 503:
+                        break
+                    await asyncio.sleep(min(0.1 * 2 ** attempt, 1))
                 response.raise_for_status()
 
         await asyncio.gather(*(warm(item_id) for item_id in ids))

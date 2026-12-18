@@ -11,13 +11,18 @@ from redis.exceptions import ConnectionError
 
 import repository
 import cache_storage
+import service
 from cache_storage import ModerationResultCache, get_result_cache, redis_url
 from database import connect_db
 from jobs import moderation_worker
 from main import app
-from repository import AdvertisementRepository, ModerationTaskRepository, UserRepository
+from repository import (
+    AdvertisementRepository, ModerationTaskRepository,
+    PooledAdvertisementRepository, UserRepository,
+)
 from routers.async_predict import get_result_repository
 from routers.predict import moderation_service
+from service import AdvertisementNotFoundError, CachedSimplePredictionService, SimplePredictionService
 
 pytestmark = pytest.mark.anyio
 
@@ -388,3 +393,44 @@ async def test_simple_prediction_cache_hit_and_close_invalidation(
         assert (await db_client.post("/simple_predict", params={"item_id": item_id})).status_code == 404
     finally:
         await result_cache.delete_prediction(item_id)
+
+
+@pytest.mark.integration
+async def test_close_during_prediction_does_not_restore_cache(result_cache, monkeypatch):
+    connection = await connect_db()
+    seller_id = item_id = None
+    pending = None
+    release_model = asyncio.Event()
+    model_started = asyncio.Event()
+    try:
+        seller_id = await UserRepository(connection).create("Cache", "ConcurrentClose", False, 0)
+        item_id = await AdvertisementRepository(connection).create(
+            seller_id, "Lamp", "Concurrent close", 1, 0,
+        )
+
+        async def blocked_model():
+            model_started.set()
+            await release_model.wait()
+
+        monkeypatch.setattr(service, "model_delay", blocked_model)
+        prediction = CachedSimplePredictionService(
+            SimplePredictionService(PooledAdvertisementRepository(), moderation_service),
+            result_cache,
+        )
+        pending = asyncio.create_task(prediction.predict_violation(item_id))
+        await asyncio.wait_for(model_started.wait(), 2)
+        assert await ModerationTaskRepository(connection, result_cache).close_advertisement(item_id)
+        release_model.set()
+        with pytest.raises(AdvertisementNotFoundError):
+            await pending
+        assert await result_cache.get_prediction(item_id) is None
+    finally:
+        release_model.set()
+        if pending is not None:
+            await asyncio.gather(pending, return_exceptions=True)
+        if item_id is not None:
+            await result_cache.delete_prediction(item_id)
+            await connection.execute("DELETE FROM advertisements WHERE id = $1", item_id)
+        if seller_id is not None:
+            await connection.execute("DELETE FROM users WHERE id = $1", seller_id)
+        await connection.close()

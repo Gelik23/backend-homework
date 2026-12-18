@@ -114,6 +114,7 @@ async def test_cached_prediction_hit_skips_model_and_database():
     cache.get_prediction.assert_awaited_once_with(42)
     cache.set_prediction.assert_not_awaited()
     prediction.predict_violation.assert_not_awaited()
+    prediction.cache_prediction_if_open.assert_not_awaited()
 
 
 async def test_cached_prediction_miss_saves_result():
@@ -121,11 +122,25 @@ async def test_cached_prediction_miss_saves_result():
     prediction.predict_violation.return_value = True
     cache = AsyncMock()
     cache.get_prediction.return_value = None
+    prediction.cache_prediction_if_open.return_value = True
 
     assert await CachedSimplePredictionService(prediction, cache).predict_violation(42) is True
 
     prediction.predict_violation.assert_awaited_once_with(42)
-    cache.set_prediction.assert_awaited_once_with(42, True)
+    prediction.cache_prediction_if_open.assert_awaited_once_with(42, True, cache)
+
+
+async def test_cached_prediction_rejects_result_if_advertisement_closed():
+    prediction = AsyncMock()
+    prediction.predict_violation.return_value = True
+    prediction.cache_prediction_if_open.return_value = False
+    cache = AsyncMock()
+    cache.get_prediction.return_value = None
+
+    with pytest.raises(AdvertisementNotFoundError):
+        await CachedSimplePredictionService(prediction, cache).predict_violation(42)
+
+    prediction.cache_prediction_if_open.assert_awaited_once_with(42, True, cache)
 
 
 async def test_cached_prediction_falls_back_when_redis_is_unavailable():
@@ -133,9 +148,9 @@ async def test_cached_prediction_falls_back_when_redis_is_unavailable():
     prediction.predict_violation.return_value = True
     cache = AsyncMock()
     cache.get_prediction.side_effect = ConnectionError("offline")
-    cache.set_prediction.side_effect = ConnectionError("offline")
+    prediction.cache_prediction_if_open.side_effect = ConnectionError("offline")
 
     assert await CachedSimplePredictionService(prediction, cache).predict_violation(42) is True
 
     prediction.predict_violation.assert_awaited_once_with(42)
-    cache.set_prediction.assert_awaited_once_with(42, True)
+    prediction.cache_prediction_if_open.assert_awaited_once_with(42, True, cache)
