@@ -6,8 +6,10 @@ from uuid import uuid4
 from redis.exceptions import RedisError
 
 from cache_storage import ModerationResultCache
-from database import connect_db
+from database import acquire_connection
+from metrics import CACHE_REQUESTS
 from schemas import Advertisement
+from trace_context import current_trace_id
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +70,14 @@ class AdvertisementRepository:
         return Advertisement(**dict(row)) if row is not None else None
 
 
+class PooledAdvertisementRepository:
+    """Fetches the row and releases the pool slot before the model runs."""
+
+    async def get_for_prediction(self, item_id: int) -> Advertisement | None:
+        async with acquire_connection() as connection:
+            return await AdvertisementRepository(connection).get_for_prediction(item_id)
+
+
 class ModerationTaskRepository:
     def __init__(
         self, connection: asyncpg.Connection | None = None,
@@ -92,16 +102,18 @@ class ModerationTaskRepository:
                 item_id,
             )
             event_id = uuid4()
+            trace_id = current_trace_id()
             payload = {
                 "event_id": str(event_id),
                 "task_id": row["id"],
                 "item_id": item_id,
                 "created_at": row["created_at"].isoformat(),
+                "trace_id": trace_id,
             }
             await self._connection.execute(
-                "INSERT INTO outbox (event_id, topic, key, payload) "
-                "VALUES ($1, $2, $3, $4::jsonb)",
-                event_id, "moderation.requests", str(item_id), json.dumps(payload),
+                "INSERT INTO outbox (event_id, topic, key, payload, trace_id) "
+                "VALUES ($1, $2, $3, $4::jsonb, $5)",
+                event_id, "moderation.requests", str(item_id), json.dumps(payload), trace_id,
             )
             return row["id"]
 
@@ -110,37 +122,41 @@ class ModerationTaskRepository:
             try:
                 cached = await self._cache.get(task_id)
                 if cached is not None:
+                    CACHE_REQUESTS.labels("hit").inc()
                     return cached
+                CACHE_REQUESTS.labels("miss").inc()
             except RedisError:
                 logger.warning("Redis unavailable while reading task %s", task_id)
+                CACHE_REQUESTS.labels("error").inc()
 
-        owns_connection = self._connection is None
-        connection = self._connection or await connect_db()
-        try:
-            if self._cache is None:
-                row = await connection.fetchrow(
-                    "SELECT id AS task_id, status, is_violation, error_message "
-                    "FROM moderation_results WHERE id = $1", task_id,
-                )
-                return dict(row) if row is not None else None
+        if self._connection is None:
+            async with acquire_connection() as connection:
+                return await self._get_from_database(task_id, connection)
+        return await self._get_from_database(task_id, self._connection)
 
-            async with connection.transaction():
-                # Hold the row lock until the cache write finishes. A worker or
-                # /close then cannot invalidate before this read fills Redis.
-                row = await connection.fetchrow(
-                    "SELECT id AS task_id, status, is_violation, error_message "
-                    "FROM moderation_results WHERE id = $1 FOR SHARE", task_id,
-                )
-                result = dict(row) if row is not None else None
-                if result is not None:
-                    try:
-                        await self._cache.set(task_id, result)
-                    except RedisError:
-                        logger.warning("Redis unavailable while caching task %s", task_id)
-                return result
-        finally:
-            if owns_connection:
-                await connection.close()
+    async def _get_from_database(self, task_id: int, connection: asyncpg.Connection) -> dict | None:
+        if self._cache is None:
+            row = await connection.fetchrow(
+                "SELECT id AS task_id, status, is_violation, error_message "
+                "FROM moderation_results WHERE id = $1", task_id,
+            )
+            return dict(row) if row is not None else None
+
+        async with connection.transaction():
+            # Hold the row lock until the cache write finishes. A worker or
+            # /close then cannot invalidate before this read fills Redis.
+            row = await connection.fetchrow(
+                "SELECT id AS task_id, status, is_violation, error_message "
+                "FROM moderation_results WHERE id = $1 FOR SHARE", task_id,
+            )
+            result = dict(row) if row is not None else None
+            if result is not None:
+                try:
+                    await self._cache.set(task_id, result)
+                except RedisError:
+                    logger.warning("Redis unavailable while caching task %s", task_id)
+                    CACHE_REQUESTS.labels("error").inc()
+            return result
 
     async def close_advertisement(self, item_id: int) -> bool:
         if self._connection is None:
@@ -154,9 +170,13 @@ class ModerationTaskRepository:
             task_ids = [row["id"] for row in await self._connection.fetch(
                 "SELECT id FROM moderation_results WHERE item_id = $1", item_id,
             )]
-            # Redis failure aborts this transaction, preserving consistency.
             if self._cache is not None:
-                await self._cache.delete_many(task_ids)
+                try:
+                    await self._cache.delete_many(task_ids)
+                    await self._cache.delete_prediction(item_id)
+                except RedisError:
+                    logger.warning("Redis unavailable while closing advertisement %s", item_id)
+                    CACHE_REQUESTS.labels("error").inc()
             await self._connection.execute(
                 "UPDATE advertisements SET is_closed = true WHERE id = $1", item_id,
             )
@@ -167,5 +187,10 @@ class ModerationTaskRepository:
             # the first deletion. DELETE waits for it, then this deletion clears
             # the last old value before PostgreSQL commits.
             if self._cache is not None:
-                await self._cache.delete_many(task_ids)
+                try:
+                    await self._cache.delete_many(task_ids)
+                    await self._cache.delete_prediction(item_id)
+                except RedisError:
+                    logger.warning("Redis unavailable while closing advertisement %s", item_id)
+                    CACHE_REQUESTS.labels("error").inc()
         return True

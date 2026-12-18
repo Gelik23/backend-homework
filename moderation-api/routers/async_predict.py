@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, HTTPException, Path
 from pydantic import BeforeValidator
 
 from cache_storage import ModerationResultCache, get_result_cache
-from database import get_connection
+from database import DatabaseUnavailable, get_connection
 from repository import ModerationTaskRepository
 from schemas import AsyncPredictRequest, ModerationResultResponse, PendingModerationResponse
 
@@ -33,6 +33,7 @@ async def async_predict(
         raise HTTPException(status_code=500, detail="Internal server error") from exc
     if task_id is None:
         raise HTTPException(status_code=404, detail="Advertisement not found")
+    logger.info("moderation_task_created", extra={"task_id": task_id, "item_id": request.item_id})
     return PendingModerationResponse(task_id=task_id)
 
 
@@ -43,6 +44,8 @@ async def moderation_result(
 ) -> ModerationResultResponse:
     try:
         result = await repository.get(task_id)
+    except DatabaseUnavailable as exc:
+        raise HTTPException(status_code=503, detail="PostgreSQL is unavailable") from exc
     except Exception as exc:
         logger.exception("Ошибка при чтении задачи %s", task_id)
         raise HTTPException(status_code=500, detail="Internal server error") from exc

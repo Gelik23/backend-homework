@@ -96,7 +96,9 @@ async def test_connection_interface_errors_are_retried(connection, item_id, monk
 
     await worker.handle_message(message, producer, pool)
 
-    assert pool.attempts == 3
+    # Two failed checkouts and two short checkouts on the successful attempt:
+    # one to read the advertisement, one to save the model result.
+    assert pool.attempts == 4
     assert sleep.await_count == 2
     producer.send_and_wait.assert_not_awaited()
     assert await connection.fetchval(
@@ -281,6 +283,27 @@ async def test_invalid_event_id_marks_task_failed_and_invalidates_cache(
         "SELECT status FROM moderation_results WHERE id = $1", task_id,
     ) == "failed"
     cache.delete.assert_awaited_once_with(task_id)
+
+
+@pytest.mark.integration
+async def test_naive_created_at_goes_to_dlq_before_model_runs(connection, item_id, monkeypatch):
+    task_id, message = await make_message(connection, item_id)
+    payload = json.loads(message.value)
+    payload["created_at"] = "2026-01-01T00:00:00"
+    message.value = json.dumps(payload).encode()
+    predictor = Mock(wraps=moderation_service.predict_violation)
+    monkeypatch.setattr(moderation_service, "predict_violation", predictor)
+    producer = AsyncMock()
+
+    await worker.handle_message(message, producer, SingleConnectionPool(connection))
+
+    predictor.assert_not_called()
+    dlq = json.loads(producer.send_and_wait.call_args.args[1])
+    assert dlq["error_type"] == "PermanentModerationError"
+    assert dlq["attempts"] == 1
+    assert await connection.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", task_id,
+    ) == "failed"
 
 
 async def test_shutdown_finishes_current_message_and_commits(monkeypatch):

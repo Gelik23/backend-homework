@@ -3,16 +3,18 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from trace_context import current_trace_id
 
 logger = logging.getLogger(__name__)
 
 
-def write_prediction_audit(item_id: int, result: bool, endpoint: str) -> None:
+def write_prediction_audit(item_id: int, result: bool, endpoint: str, trace_id: str | None = None) -> None:
     record = {
         "time": datetime.now(timezone.utc).isoformat(),
         "item_id": item_id,
         "result": result,
         "endpoint": endpoint,
+        "trace_id": trace_id or current_trace_id(),
     }
     path = Path(os.getenv("PREDICTIONS_LOG_PATH", "logs/predictions.jsonl"))
     try:

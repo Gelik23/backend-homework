@@ -95,7 +95,8 @@ fastapi dev
 полей прежней схемы одним SQL-запросом с `JOIN users`. SQL использует плейсхолдеры.
 `SimplePredictionService` проверяет наличие объявления и вызывает прежний
 `ModerationService`. `violations_qty` хранится, но не меняет правило из ДЗ 1.
-Соединение `asyncpg` открывается на запрос и закрывается после него.
+`/simple_predict` берёт соединение из пула только для чтения объявления и
+освобождает его до вызова модели.
 
 ### Новый запрос
 
@@ -110,7 +111,8 @@ curl -X POST 'http://127.0.0.1:8000/simple_predict?item_id=42'
 - `400` — обязательный `item_id` отсутствует, не является целым или выходит за
   диапазон `1..2147483647` (положительный ID, помещающийся в PostgreSQL INTEGER).
 - `404` и `{"detail": "Advertisement not found"}` — объявления нет в БД.
-- `500` и `{"detail": "Internal server error"}` — ошибка получения данных или предсказания.
+- `500` и `{"detail": "Internal server error"}` — внутренняя ошибка предсказания.
+- `503` — модель превысила таймаут или PostgreSQL недоступна.
 
 Пример данных для ручной проверки (через psql внутри контейнера):
 
@@ -302,4 +304,246 @@ fastapi dev
 ```sh
 pytest -m integration
 pytest -m "not integration"
+```
+
+## ДЗ 6: наблюдаемость и устойчивость
+
+Все команды выполняются из `moderation-api` в отдельных терминалах. Python
+3.12 и Docker Desktop должны быть запущены. После установки зависимостей:
+
+```sh
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python -m pip install --no-deps -r requirements-pgmigrate.txt
+docker compose up -d --wait
+sh docker/redpanda/create_topics.sh
+pgmigrate -d db -t latest migrate
+python -m scripts.seed
+```
+
+Запуск по одному процессу на терминал:
+
+```sh
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 fastapi dev --host 0.0.0.0
+```
+
+```sh
+python -m jobs.outbox_relay
+```
+
+```sh
+python -m jobs.moderation_worker
+```
+
+```sh
+docker compose run --rm k6 run -e RATE=100 -e DURATION=20s /scripts/k6.js
+```
+
+Prometheus: <http://localhost:9090>, Grafana: <http://localhost:3000>.
+Datasource и дашборд `Moderation Service` загружаются автоматически из
+`observability/grafana/provisioning`; вручную их создавать не нужно. Три
+Prometheus job (`api`, `worker`, `relay`) опрашивают процессы каждые 5 секунд.
+Метрики Prometheus сохраняются в Docker-томе 31 день, чтобы покрыть
+30-дневное окно SLO.
+Метрики доступны на `:8000/metrics`, `:8001/metrics`, `:8002/metrics`.
+`GET /health/live` не проверяет зависимости; `GET /health/ready` проверяет
+PostgreSQL и Redis. Health и `/metrics` не входят в RED-метрики.
+
+Настройки модели: `MODEL_DELAY_MIN_S=0.1`, `MODEL_DELAY_MAX_S=6`,
+`MODEL_FAILURE_RATE=0`, `MODEL_TIMEOUT_S=3`. Границы задержки и нулевая
+доля ошибок сохраняют исходную модель ДЗ 5; таймаут — новое ограничение
+ДЗ 6. При таймауте синхронные ручки отвечают `503` с предложением использовать
+`/async_predict`; воркер считает таймаут временной ошибкой и повторяет задачу.
+`PREDICTION_CACHE_TTL_S=300` управляет временем жизни кэша
+`/simple_predict`, в секундах. Сохранённые результаты асинхронных задач имеют
+прежние TTL 5 секунд для `pending` и час для конечных статусов. Redis клиент
+переиспользуется между запросами, а время подключения и чтения ограничено
+150 мс.
+
+### Зависимости и пул соединений
+
+`/simple_predict` берёт соединение из пула только для чтения объявления,
+возвращает его и затем вызывает модель. Воркер также читает данные и
+сохраняет результат в двух коротких обращениях к пулу. При 1000 RPS и
+среднем ожидании модели 175 мс удержание соединения во время вычисления
+потребовало бы около 175 одновременных соединений по закону Литтла, хотя
+размер пула API — 10. Ожидание свободного соединения ограничено 200 мс,
+после чего клиент получает `503`.
+
+Проверка деградации Redis на работающем сервисе:
+
+```sh
+docker compose stop redis
+curl -X POST 'http://localhost:8000/simple_predict?item_id=ID_ИЗ_SEED'
+curl http://localhost:8000/health/ready
+docker compose start redis
+```
+
+В живой проверке `/simple_predict` продолжил отвечать `200`, readiness
+вернул `200` и `"status":"degraded"`; после запуска Redis readiness снова
+вернул `"status":"ok"` без перезапуска API. При недоступной PostgreSQL
+readiness отвечает `503`, а liveness остаётся `200`. Это также проверено
+остановкой контейнера PostgreSQL: запрос к не закэшированному объявлению
+вернул `503` за 5 мс; после `docker compose start postgres` readiness и
+предсказание снова отвечали `200`.
+
+### Нагрузочное тестирование
+
+`python -m scripts.seed` создаёт 1000 объявлений и сохраняет их ID в
+`load/item_ids.json` (локальный файл не входит в Git). k6 использует открытую
+модель `constant-arrival-rate`, поэтому `RATE` задаёт предложенную частоту,
+а фактический RPS может быть ниже при перегрузке. Для сравнения холодного
+и тёплого кэша использовали:
+
+```sh
+python -m scripts.clear_seed_cache
+docker compose run --rm k6 run -e RATE=10 -e DURATION=20s /scripts/k6.js
+python -m scripts.clear_seed_cache
+python -m scripts.warm
+docker compose run --rm k6 run -e RATE=10 -e DURATION=20s /scripts/k6.js
+```
+
+`clear_seed_cache` удаляет ровно ключи тестовых объявлений: для данного
+сценария кэш становится пустым, а другие ключи Redis сохраняются. На
+выделенном пустом стенде тот же холодный старт можно получить через
+`FLUSHALL`. Порог доступности k6 считает ответы `5xx` и запросы без
+HTTP-ответа; клиентские `4xx` не расходуют бюджет доступности из `SLO.md`.
+Во всех измерениях модель работала с задержкой 0,05–0,3 с,
+`MODEL_FAILURE_RATE=0`; API запущен одним процессом на `0.0.0.0:8000`
+командой `uvicorn main:app --host 0.0.0.0 --no-access-log` с указанными выше
+переменными окружения, чтобы запись access log не влияла на нагрузочные замеры;
+запуски k6 длились 20 секунд. Значения p50/p95/p99 и фактического RPS взяты
+из k6, доля попаданий — из `cache_requests_total` на дашборде
+(попадания / (попадания + промахи)).
+
+| Кэш | RATE | Факт. RPS | p50, мс | p95, мс | p99, мс | Ошибки | Hit ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Холодный | 10 | 10,0 | 184,2 | 300,6 | 305,9 | 0% | 10% |
+| Тёплый | 10 | 10,0 | 5,4 | 7,1 | 8,2 | 0% | 100% |
+| Тёплый | 100 | 100,0 | 3,2 | 4,6 | 5,2 | 0% | 100% |
+| Тёплый | 1000 | 1000,0 | 1,0 | 19,6 | 125,7 | 0% | 100% |
+| Тёплый | 1500 | 975,5 | 860,8 | 958,0 | 970,1 | 0,13% | 100%* |
+| Тёплый | 2000 | 936,0 | 903,6 | 1112,6 | 1285,6 | 0,83% | 100%* |
+
+\* Hit ratio считается только по успешным обращениям к кэшу; на двух
+тяжёлых прогонах было 50 и 86 ошибок Redis соответственно. Оба уровня
+перестали укладываться в SLO задержки 500 мс. При `RATE=1500` k6 не успел
+выполнить 9868 итераций из-за лимита 800 VU. По `api_cpu_seconds_total`
+API потратил около 23,7 CPU секунды за 20 секунд нагрузки, а
+`db_pool_acquire_timeouts_total` не вырос и модель на прогретом кэше не
+вызывалась. Ограничение этого стенда находится в обработке запросов API,
+Redis и доступной конкуренции генератора нагрузки, а не в пуле PostgreSQL
+или модели. Точный предел между 1000 и 1500 предложенными RPS зависит от
+этого компьютера и настройки k6.
+
+Скриншоты ниже сделаны во время отдельного 30-секундного повторного прогона
+`RATE=2000`: фактическая скорость составила 919 RPS, p95 — 1,15 с,
+ошибок не было. Цель по задержке снова нарушена, при этом CPU API достигал
+примерно 1,1 ядра, а пул PostgreSQL оставался свободным.
+
+![Дашборд Grafana во время прогона RATE=2000](docs/dashboard-heavy.png)
+
+![CPU API и свободный пул PostgreSQL при тяжёлой нагрузке](docs/dashboard-saturation.png)
+
+### SLO и алерт
+
+Два SLO, PromQL и бюджеты ошибок приведены в [`SLO.md`](SLO.md). Алерт
+`SimplePredictErrorBudgetBurn` требует превышения 14,4-кратного burn rate
+одновременно в окнах 1 час и 5 минут. Для проверки с инъекцией отказов
+запустите API с `MODEL_FAILURE_RATE=0.2` и
+`PREDICTION_CACHE_TTL_S=1` (односекундный TTL не скрывает отказы модели),
+очистите только тестовые ключи и запустите нагрузку:
+
+```sh
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_FAILURE_RATE=0.2 PREDICTION_CACHE_TTL_S=1 fastapi dev --host 0.0.0.0
+python -m scripts.clear_seed_cache
+docker compose run --rm k6 run -e RATE=20 -e DURATION=2m /scripts/k6.js
+```
+
+На чистой временной базе Prometheus алерт перешёл в `firing`: k6 получил
+478 ошибок из 2400 запросов (19,9%). Снимок
+страницы <http://localhost:9090/alerts>:
+
+![Алерт SimplePredictErrorBudgetBurn в состоянии firing](docs/alert-firing.png)
+
+Проверки: `pytest -m integration`, `pytest -m "not integration"` и
+`docker compose config -q`.
+
+## ДЗ 6: бонус 1 — ограничение модели под нагрузкой
+
+Для синхронных `/predict` и `/simple_predict` число одновременных вызовов
+модели ограничено `asyncio.Semaphore`. Настройки: `MODEL_MAX_CONCURRENCY=32`
+и `MODEL_QUEUE_TIMEOUT_S=0.05` по умолчанию. Если слот за это время не
+освободился, ручка отвечает `503` с `Retry-After: 1`; бесконечной очереди
+нет. `/simple_predict` резервирует слот до чтения из PostgreSQL, чтобы
+отклонённые запросы не занимали пул БД. Кэшированный ответ возвращается до
+резервирования слота. Асинхронный воркер этим лимитом не ограничен.
+`model_in_flight` показывает текущие вызовы модели в API,
+`model_rejected_total` считает отказы по лимиту. `MODEL_MAX_CONCURRENCY=0`
+отключает ограничение для сравнительного прогона.
+
+Сравнение выполнено на одной машине и одной ручке `/predict`, без кэша:
+предложенная нагрузка 1500 запросов/с в течение 20 секунд, что выше
+достигнутого в пункте 7 уровня около 1000 запросов/с. В обоих случаях
+`MODEL_DELAY_MIN_S=0.05`, `MODEL_DELAY_MAX_S=0.3`,
+`MODEL_QUEUE_TIMEOUT_S=0.02`, один процесс API. Менялся только
+`MODEL_MAX_CONCURRENCY`. В одном терминале запустить API с лимитом `0`,
+в другом — тест, затем перезапустить API с лимитом `32` и повторить тест:
+
+```sh
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_MAX_CONCURRENCY=0 MODEL_QUEUE_TIMEOUT_S=0.02 uvicorn main:app --host 0.0.0.0 --no-access-log
+python -m scripts.run_bulkhead_load unbounded --rate 1500 --duration 20s
+MODEL_DELAY_MIN_S=0.05 MODEL_DELAY_MAX_S=0.3 MODEL_MAX_CONCURRENCY=32 MODEL_QUEUE_TIMEOUT_S=0.02 uvicorn main:app --host 0.0.0.0 --no-access-log
+python -m scripts.run_bulkhead_load bounded --rate 1500 --duration 20s
+```
+
+Команды запуска API выполняются **по очереди**; `run_bulkhead_load.py`
+запускается в отдельном терминале. Скрипт сохраняет сводку k6 в
+`load/results/` и сразу после нагрузки посылает серии из 10 параллельных
+запросов. Время восстановления — до первой серии, где все 10 ответов имеют
+статус `200` и задержку менее 500 мс. `gracefulStop=0s` обрывает ещё
+выполняющиеся итерации k6, чтобы замер начинался сразу после 20 секунд.
+
+| Лимит модели | Факт. RPS | p99 успешных, мс | Ошибки HTTP | Восстановление, с |
+| --- | ---: | ---: | ---: | ---: |
+| Выключен (`0`) | 891,5 | 5041,8 | 20,28% | 1,61 |
+| 32 вызова | 1495,8 | 320,6 | 87,90% | 0,37 |
+
+Без ограничения k6 достиг лимита 800 виртуальных пользователей и пропустил
+11 362 запланированные итерации. С ограничением 26 324 запроса получили
+быстрый отказ по `model_rejected_total`, а
+`db_pool_acquire_timeouts_total` остался равен нулю. Большая доля ошибок
+при лимите ожидаема: лишние запросы получают `503` и могут повторить попытку
+по `Retry-After`. У успешно принятых запросов p99 заметно ниже; после снятия
+нагрузки сервис быстрее возвращается к ответам менее 500 мс.
+
+## ДЗ 6: бонус 2 — сквозной `trace_id`
+
+Middleware принимает `X-Request-ID` или создаёт UUID и возвращает его в
+ответе. Значение хранится в `contextvars`, записывается в столбец
+`outbox.trace_id` (миграция `V004__outbox_trace_id.sql`), передаётся relay в
+Kafka-заголовке `trace_id` и подхватывается воркером. Приложение пишет JSON
+логи в `logs/api.jsonl`, `logs/relay.jsonl`, `logs/worker.jsonl`; каждая
+строка содержит `trace_id`. Метрики используют только прежние лейблы без
+`trace_id`.
+
+Проверка на запущенных API, relay и worker с существующим объявлением
+`item_id=712` (на новой базе возьмите ID из `load/item_ids.json`):
+
+```sh
+curl -i -X POST http://localhost:8000/async_predict \
+  -H 'Content-Type: application/json' \
+  -H 'X-Request-ID: hw6-bonus-trace-20261218-a1' \
+  -d '{"item_id":712}'
+rg 'hw6-bonus-trace-20261218-a1' logs/{api,relay,worker}.jsonl
+```
+
+Выполненный запрос вернул `202`, заголовок
+`X-Request-ID: hw6-bonus-trace-20261218-a1` и
+`{"task_id":764,"status":"pending"}`. Строки из логов этого запроса:
+
+```json
+{"time":"2026-12-18T09:11:27.908376+00:00","level":"INFO","logger":"routers.async_predict","message":"moderation_task_created","trace_id":"hw6-bonus-trace-20261218-a1","task_id":764,"item_id":712}
+{"time":"2026-12-18T09:11:28.005655+00:00","level":"INFO","logger":"__main__","message":"outbox_event_published","trace_id":"hw6-bonus-trace-20261218-a1","event_id":"736b2145-0b6c-4b05-94c4-3f2298f9e8b1","topic":"moderation.requests"}
+{"time":"2026-12-18T09:11:28.622357+00:00","level":"INFO","logger":"__main__","message":"moderation_event_completed","trace_id":"hw6-bonus-trace-20261218-a1","event_id":"736b2145-0b6c-4b05-94c4-3f2298f9e8b1","task_id":764}
 ```

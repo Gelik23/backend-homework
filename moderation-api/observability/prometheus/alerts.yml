@@ -1,0 +1,19 @@
+groups:
+  - name: moderation-slo
+    rules:
+      - alert: SimplePredictErrorBudgetBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[1h]))
+            / clamp_min(sum(rate(http_requests_total{path="/simple_predict"}[1h])), 1e-9)
+          ) > (14.4 * 0.005)
+          and
+          (
+            sum(rate(http_requests_total{path="/simple_predict",status=~"5.."}[5m]))
+            / clamp_min(sum(rate(http_requests_total{path="/simple_predict"}[5m])), 1e-9)
+          ) > (14.4 * 0.005)
+        for: 0m
+        labels:
+          severity: page
+        annotations:
+          summary: "/simple_predict is burning its availability budget 14.4x faster than planned"

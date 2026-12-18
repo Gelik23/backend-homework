@@ -25,6 +25,12 @@ async def test_relay_publishes_only_unpublished(connection, item_id):
     topic, value = producer.send_and_wait.call_args.args
     assert topic == "moderation.requests"
     assert producer.send_and_wait.call_args.kwargs["key"] == str(item_id).encode()
+    trace_id = await connection.fetchval(
+        "SELECT trace_id FROM outbox WHERE (payload->>'task_id')::int = $1", first,
+    )
+    assert producer.send_and_wait.call_args.kwargs["headers"] == [
+        ("trace_id", trace_id.encode()),
+    ]
     assert json.loads(value)["task_id"] == first
     assert await connection.fetchval(
         "SELECT published_at IS NOT NULL FROM outbox "

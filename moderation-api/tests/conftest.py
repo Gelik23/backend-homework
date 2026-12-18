@@ -8,6 +8,7 @@ from cache_storage import get_result_cache
 from database import get_connection
 from main import app
 from repository import AdvertisementRepository, UserRepository
+from routers.simple_predict import get_prediction_repository
 from routers.async_predict import get_result_repository
 from repository import ModerationTaskRepository
 
@@ -45,6 +46,7 @@ async def db_client(connection):
     app.dependency_overrides[get_connection] = override_connection
     app.dependency_overrides[get_result_repository] = lambda: ModerationTaskRepository(connection)
     app.dependency_overrides[get_result_cache] = lambda: None
+    app.dependency_overrides[get_prediction_repository] = lambda: AdvertisementRepository(connection)
     try:
         async with AsyncClient(
             transport=ASGITransport(app=app), base_url="http://test",
@@ -54,6 +56,7 @@ async def db_client(connection):
         app.dependency_overrides.pop(get_connection, None)
         app.dependency_overrides.pop(get_result_repository, None)
         app.dependency_overrides.pop(get_result_cache, None)
+        app.dependency_overrides.pop(get_prediction_repository, None)
 
 
 @pytest.fixture

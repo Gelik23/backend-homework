@@ -10,12 +10,14 @@ import redis.asyncio as redis
 from redis.exceptions import ConnectionError
 
 import repository
+import cache_storage
 from cache_storage import ModerationResultCache, get_result_cache, redis_url
 from database import connect_db
 from jobs import moderation_worker
 from main import app
 from repository import AdvertisementRepository, ModerationTaskRepository, UserRepository
 from routers.async_predict import get_result_repository
+from routers.predict import moderation_service
 
 pytestmark = pytest.mark.anyio
 
@@ -26,18 +28,31 @@ def mock_connection():
     return connection
 
 
+async def test_cache_dependency_reuses_client_across_requests():
+    await cache_storage.close_redis_client()
+    try:
+        first = get_result_cache()
+        second = get_result_cache()
+        assert first.client is second.client
+    finally:
+        await cache_storage.close_redis_client()
+
+
 async def test_repository_returns_cache_hit_without_database(monkeypatch):
     cache = AsyncMock()
     result = {"task_id": 42, "status": "completed", "is_violation": True,
               "error_message": None}
     cache.get.return_value = result
-    connect = AsyncMock(side_effect=AssertionError("PostgreSQL must not be used"))
-    monkeypatch.setattr(repository, "connect_db", connect)
+    @asynccontextmanager
+    async def forbidden_connection():
+        raise AssertionError("PostgreSQL must not be used")
+        yield
+
+    monkeypatch.setattr(repository, "acquire_connection", forbidden_connection)
 
     assert await ModerationTaskRepository(cache=cache).get(42) == result
 
     cache.get.assert_awaited_once_with(42)
-    connect.assert_not_awaited()
     cache.set.assert_not_awaited()
 
 
@@ -105,19 +120,27 @@ async def test_pending_result_is_cached():
     cache.set.assert_awaited_once_with(42, connection.fetchrow.return_value)
 
 
-async def test_cache_miss_opens_and_closes_database_connection(monkeypatch):
+async def test_cache_miss_acquires_and_releases_pool_connection(monkeypatch):
     cache = AsyncMock()
     cache.get.return_value = None
     connection = mock_connection()
     connection.fetchrow.return_value = None
-    connect = AsyncMock(return_value=connection)
-    monkeypatch.setattr(repository, "connect_db", connect)
+    events = []
+
+    @asynccontextmanager
+    async def acquire():
+        events.append("acquired")
+        try:
+            yield connection
+        finally:
+            events.append("released")
+
+    monkeypatch.setattr(repository, "acquire_connection", acquire)
 
     assert await ModerationTaskRepository(cache=cache).get(42) is None
 
-    connect.assert_awaited_once()
+    assert events == ["acquired", "released"]
     connection.fetchrow.assert_awaited_once()
-    connection.close.assert_awaited_once()
     cache.set.assert_not_awaited()
 
 
@@ -317,6 +340,7 @@ async def test_close_deletes_results_and_invalidates_cache(
 
 
 @pytest.mark.integration
+@pytest.mark.integration
 async def test_close_missing_and_invalid_ids(db_client):
     assert (await db_client.post("/close", params={"item_id": 2147483647})).status_code == 404
     for value in ("0", "abc", "2147483648"):
@@ -324,7 +348,7 @@ async def test_close_missing_and_invalid_ids(db_client):
 
 
 @pytest.mark.integration
-async def test_close_rolls_back_if_cache_cannot_be_invalidated(
+async def test_close_succeeds_if_redis_cannot_be_invalidated(
     db_client, connection, item_id,
 ):
     task_id = await ModerationTaskRepository(connection).create(item_id)
@@ -334,10 +358,33 @@ async def test_close_rolls_back_if_cache_cannot_be_invalidated(
 
     response = await db_client.post("/close", params={"item_id": item_id})
 
-    assert response.status_code == 500
+    assert response.status_code == 200
     assert await connection.fetchval(
         "SELECT is_closed FROM advertisements WHERE id = $1", item_id,
-    ) is False
+    ) is True
     assert await connection.fetchval(
         "SELECT count(*) FROM moderation_results WHERE id = $1", task_id,
-    ) == 1
+    ) == 0
+
+
+@pytest.mark.integration
+async def test_simple_prediction_cache_hit_and_close_invalidation(
+    db_client, item_id, result_cache, monkeypatch,
+):
+    predictor = Mock(wraps=moderation_service.predict_violation)
+    monkeypatch.setattr(moderation_service, "predict_violation", predictor)
+    app.dependency_overrides[get_result_cache] = lambda: result_cache
+    try:
+        first = await db_client.post("/simple_predict", params={"item_id": item_id})
+        second = await db_client.post("/simple_predict", params={"item_id": item_id})
+        assert first.status_code == second.status_code == 200
+        assert first.json() == second.json()
+        predictor.assert_called_once()
+        assert await result_cache.get_prediction(item_id) == first.json()
+
+        closed = await db_client.post("/close", params={"item_id": item_id})
+        assert closed.status_code == 200
+        assert await result_cache.get_prediction(item_id) is None
+        assert (await db_client.post("/simple_predict", params={"item_id": item_id})).status_code == 404
+    finally:
+        await result_cache.delete_prediction(item_id)
