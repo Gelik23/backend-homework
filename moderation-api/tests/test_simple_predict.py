@@ -1,10 +1,11 @@
 from unittest.mock import AsyncMock
 
 import pytest
+from redis.exceptions import ConnectionError
 
 from repository import AdvertisementRepository
 from routers.predict import moderation_service
-from service import AdvertisementNotFoundError, SimplePredictionService
+from service import AdvertisementNotFoundError, CachedSimplePredictionService, SimplePredictionService
 
 pytestmark = pytest.mark.anyio
 
@@ -101,3 +102,40 @@ async def test_missing_advertisement_service():
     repository.get_for_prediction.return_value = None
     with pytest.raises(AdvertisementNotFoundError):
         await SimplePredictionService(repository, moderation_service).predict_violation(42)
+
+
+async def test_cached_prediction_hit_skips_model_and_database():
+    prediction = AsyncMock()
+    cache = AsyncMock()
+    cache.get_prediction.return_value = False
+
+    assert await CachedSimplePredictionService(prediction, cache).predict_violation(42) is False
+
+    cache.get_prediction.assert_awaited_once_with(42)
+    cache.set_prediction.assert_not_awaited()
+    prediction.predict_violation.assert_not_awaited()
+
+
+async def test_cached_prediction_miss_saves_result():
+    prediction = AsyncMock()
+    prediction.predict_violation.return_value = True
+    cache = AsyncMock()
+    cache.get_prediction.return_value = None
+
+    assert await CachedSimplePredictionService(prediction, cache).predict_violation(42) is True
+
+    prediction.predict_violation.assert_awaited_once_with(42)
+    cache.set_prediction.assert_awaited_once_with(42, True)
+
+
+async def test_cached_prediction_falls_back_when_redis_is_unavailable():
+    prediction = AsyncMock()
+    prediction.predict_violation.return_value = True
+    cache = AsyncMock()
+    cache.get_prediction.side_effect = ConnectionError("offline")
+    cache.set_prediction.side_effect = ConnectionError("offline")
+
+    assert await CachedSimplePredictionService(prediction, cache).predict_violation(42) is True
+
+    prediction.predict_violation.assert_awaited_once_with(42)
+    cache.set_prediction.assert_awaited_once_with(42, True)

@@ -1,18 +1,113 @@
 # API модерации объявлений
 
-## Запуск
+## Запуск итогового сервиса
 
-Выполни команды из папки `moderation-api`. Проект проверен на Python 3.12.
+Нужны Python 3.12, Docker с Compose и свободные порты 5435, 6379,
+9092, 8080, 8000–8002, 9090 и 3000. Все команды выполняются из
+`moderation-api`. Подготовьте окружение и данные один раз:
 
 ```sh
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
 python -m pip install --no-deps -r requirements-pgmigrate.txt
-fastapi dev
+docker compose up -d --wait
+sh docker/redpanda/create_topics.sh
+pgmigrate -d db -t latest migrate
+python -m scripts.seed
 ```
 
-Интерактивная документация открывается по адресу <http://127.0.0.1:8000/docs>.
+В трёх отдельных терминалах откройте `moderation-api`, активируйте
+`source .venv/bin/activate` и запустите по одному процессу:
+
+```sh
+fastapi dev --host 0.0.0.0
+```
+
+```sh
+python -m jobs.outbox_relay
+```
+
+```sh
+python -m jobs.moderation_worker
+```
+
+`GET /health/ready` на <http://127.0.0.1:8000/health/ready> проверяет
+PostgreSQL и Redis. Документация API: <http://127.0.0.1:8000/docs>;
+Redpanda Console: <http://localhost:8080>; Prometheus:
+<http://localhost:9090>; Grafana: <http://localhost:3000>.
+
+По расписанию монитор запускается каждые пять минут, чистка outbox — ежедневно в 03:00.
+Для ручного запуска используйте `python -m jobs.moderation_monitor` и
+`python -m jobs.outbox_cleanup`. Для cron скопируйте строки из
+`jobs/crontab.example` в `crontab -e`, заменив `PROJECT_DIR` на абсолютный
+путь к вашей папке `moderation-api`. Его можно получить командой `pwd`.
+
+Тесты разделены по зависимостям:
+
+```sh
+pytest -m "not integration"
+pytest -m integration
+```
+
+Изоляция unit-тестов проверена при остановленных PostgreSQL и Redis:
+`76 passed, 69 deselected`. После их запуска интеграционные тесты дали
+`69 passed, 76 deselected`. Интеграционным тестам нужны запущенные
+PostgreSQL и Redis. Нагрузочный сценарий запускается командой
+`docker compose run --rm k6 run -e RATE=100 -e DURATION=20s /scripts/k6.js`;
+подробные результаты и настройки приведены в разделе ДЗ 6 ниже.
+
+## Структура сервиса
+
+`routers/` принимает HTTP-запросы и формирует ответы. `service.py` выполняет
+модерацию и управляет кэшированием синхронного предсказания. `repository.py`
+работает с PostgreSQL и кэшем сохранённых задач. Подключения к внешним
+сервисам создаются отдельно: PostgreSQL — в `database.py`, Redis — в
+`cache_storage.py`, Kafka — в `clients/kafka.py`; их параметры читаются из
+`settings.py`. Relay, воркер, монитор и чистка outbox находятся в `jobs/` и
+запускаются независимо от API.
+
+## Сценарий для скринкаста
+
+После подготовки окружения из раздела «Запуск итогового сервиса» запустите
+API и воркер с короткой задержкой модели, чтобы уложить демонстрацию в
+1–2 минуты: `MODEL_DELAY_MIN_S=0.1 MODEL_DELAY_MAX_S=0.3 fastapi dev --host 0.0.0.0`
+и `MODEL_DELAY_MIN_S=0.1 MODEL_DELAY_MAX_S=0.3 python -m jobs.moderation_worker`.
+Relay запускается обычной командой из инструкции выше.
+
+```sh
+ITEM_ID=$(python -c 'import json; print(json.load(open("load/item_ids.json"))[0])')
+CACHE_ITEM_ID=$(python -c 'import json; print(json.load(open("load/item_ids.json"))[1])')
+TRACE_ID=demo-$(date +%s)
+curl -i -X POST http://localhost:8000/async_predict \
+  -H 'Content-Type: application/json' -H "X-Request-ID: $TRACE_ID" \
+  -d "{\"item_id\":$ITEM_ID}"
+```
+
+1. В ответе команды выше покажите HTTP 202, `task_id` и заголовок
+   `X-Request-ID`. Сохраните `task_id` для следующего шага.
+2. В Redpanda Console (<http://localhost:8080>) покажите сообщение в
+   `moderation.requests` и группу `moderation-worker`. Повторяйте
+   `curl http://localhost:8000/moderation_result/<task_id>`, пока статус не
+   станет `completed`.
+3. Найдите один `trace_id` в `logs/api.jsonl`, `logs/relay.jsonl` и
+   `logs/worker.jsonl` через `rg "$TRACE_ID" logs/{api,relay,worker}.jsonl`.
+4. Для кэша сбросьте один тестовый ключ командой
+   `docker compose exec -T redis redis-cli DEL "moderation:prediction:$CACHE_ITEM_ID"`.
+   Дважды вызовите
+   `curl -X POST "http://localhost:8000/simple_predict?item_id=$CACHE_ITEM_ID"`,
+   затем покажите
+   `cache_requests_total` на <http://localhost:8000/metrics>. Первый вызов
+   увеличивает `miss`, второй — `hit`.
+5. Откройте <http://localhost:9090/targets> и дашборд
+   <http://localhost:3000/d/moderation/moderation-service>.
+
+Сквозная проверка после разделения клиентов: задача `955` для объявления `712`
+перешла в `completed`; outbox отмечен опубликованным, в `processed_events`
+одна запись, результат найден в Redis. Логи API, relay и воркера содержат
+`trace_id=final-check-ed60e61323ad`. Проверка кэша на объявлении `713`
+дала 231,1 мс при промахе и 4,2 мс при попадании; счётчики `miss` и `hit`
+увеличились по одному разу.
 
 ## Запрос
 
@@ -172,7 +267,7 @@ python -m jobs.moderation_monitor
 ```
 
 Последняя команда запускается один раз. Для запуска каждые пять минут есть
-`jobs/crontab.example`; в нём указаны полные пути для этого репозитория.
+`jobs/crontab.example`; путь к своей копии проекта укажите в `PROJECT_DIR`.
 Redpanda Console открывается по адресу <http://localhost:8080>.
 При запуске вне хоста можно задать `POSTGRES_HOST`, `POSTGRES_PORT`,
 `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD` и

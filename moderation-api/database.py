@@ -1,12 +1,12 @@
 import asyncio
 import logging
-import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
 import asyncpg
 from fastapi import HTTPException
 from metrics import DB_POOL_IN_USE, DB_POOL_TIMEOUTS
+from settings import postgres_connection_options
 
 logger = logging.getLogger(__name__)
 POOL_ACQUIRE_TIMEOUT_S = 0.2
@@ -20,17 +20,15 @@ class DatabaseUnavailable(Exception):
 
 
 def connection_options() -> dict[str, str | int]:
-    return {
-        "host": os.getenv("POSTGRES_HOST", "localhost"),
-        "port": int(os.getenv("POSTGRES_PORT", "5435")),
-        "database": os.getenv("POSTGRES_DB", "hw"),
-        "user": os.getenv("POSTGRES_USER", "postgres"),
-        "password": os.getenv("POSTGRES_PASSWORD", "postgres"),
-    }
+    return postgres_connection_options()
 
 
 async def connect_db() -> asyncpg.Connection:
     return await asyncpg.connect(**connection_options())
+
+
+async def create_worker_pool() -> asyncpg.Pool:
+    return await asyncpg.create_pool(min_size=0, **connection_options())
 
 
 async def get_pool() -> asyncpg.Pool:

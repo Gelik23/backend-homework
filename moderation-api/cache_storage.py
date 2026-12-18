@@ -2,11 +2,11 @@
 
 import json
 import logging
-import os
 import threading
 
 import redis.asyncio as redis
 from redis.exceptions import RedisError
+from settings import prediction_cache_ttl_s, redis_url as configured_redis_url
 
 logger = logging.getLogger(__name__)
 _client: redis.Redis | None = None
@@ -20,9 +20,6 @@ class ModerationResultCache:
     # Terminal results normally stay fixed. One hour limits memory use and
     # bounds the lifetime of stale data if cache and database ever diverge.
     TERMINAL_TTL_SECONDS = 3600
-    # A prediction is cheap to recompute and may become obsolete when an ad is
-    # edited; five minutes limit staleness if explicit invalidation cannot run.
-    PREDICTION_TTL_SECONDS = 300
 
     def __init__(self, client: redis.Redis, prefix: str = "moderation:result:") -> None:
         self.client = client
@@ -39,12 +36,11 @@ class ModerationResultCache:
         return None if raw is None else raw == "1"
 
     async def set_prediction(self, item_id: int, result: bool) -> None:
-        ttl = int(os.getenv("PREDICTION_CACHE_TTL_S", str(self.PREDICTION_TTL_SECONDS)))
-        if ttl <= 0:
-            raise ValueError("PREDICTION_CACHE_TTL_S must be positive")
+        # A prediction is cheap to recompute; five minutes bounds staleness
+        # if explicit invalidation cannot run after an advertisement changes.
         await self.client.set(
             self.prediction_key(item_id), "1" if result else "0",
-            ex=ttl,
+            ex=prediction_cache_ttl_s(),
         )
 
     async def delete_prediction(self, item_id: int) -> None:
@@ -70,7 +66,14 @@ class ModerationResultCache:
 
 
 def redis_url() -> str:
-    return os.getenv("REDIS_URL", "redis://localhost:6379/0")
+    return configured_redis_url()
+
+
+def create_redis_client() -> redis.Redis:
+    return redis.Redis.from_url(
+        redis_url(), decode_responses=True,
+        socket_connect_timeout=0.15, socket_timeout=0.15,
+    )
 
 
 def get_redis_client() -> redis.Redis:
@@ -78,10 +81,7 @@ def get_redis_client() -> redis.Redis:
     if _client is None:
         with _client_lock:
             if _client is None:
-                _client = redis.Redis.from_url(
-                    redis_url(), decode_responses=True,
-                    socket_connect_timeout=0.15, socket_timeout=0.15,
-                )
+                _client = create_redis_client()
     return _client
 
 

@@ -1,15 +1,16 @@
 import asyncio
 import json
 import logging
-import os
 
 import asyncpg
 from aiokafka import AIOKafkaProducer
 from prometheus_client import start_http_server
 
+from clients.kafka import create_producer
 from database import connect_db
 from logging_config import configure_logging
 from metrics import OUTBOX_OLDEST_AGE, OUTBOX_UNPUBLISHED
+from settings import relay_metrics_port
 from trace_context import TRACE_ID
 
 logger = logging.getLogger(__name__)
@@ -67,9 +68,8 @@ async def refresh_outbox_metrics(connection: asyncpg.Connection) -> None:
 
 
 async def run_relay() -> None:
-    broker = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
     while True:
-        producer = AIOKafkaProducer(bootstrap_servers=broker)
+        producer = create_producer()
         try:
             await producer.start()
             while True:
@@ -92,7 +92,7 @@ async def run_relay() -> None:
 
 if __name__ == "__main__":
     configure_logging("relay")
-    start_http_server(int(os.getenv("RELAY_METRICS_PORT", "8002")))
+    start_http_server(relay_metrics_port())
     try:
         asyncio.run(run_relay())
     except KeyboardInterrupt:

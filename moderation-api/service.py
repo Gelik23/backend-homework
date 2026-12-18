@@ -1,11 +1,15 @@
 import asyncio
+import logging
 import random
 import threading
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from weakref import WeakKeyDictionary
 
-from metrics import MODEL_DURATION, MODEL_IN_FLIGHT, MODEL_PREDICTIONS, MODEL_REJECTED
+from redis.exceptions import RedisError
+
+from cache_storage import ModerationResultCache
+from metrics import CACHE_REQUESTS, MODEL_DURATION, MODEL_IN_FLIGHT, MODEL_PREDICTIONS, MODEL_REJECTED
 from repository import AdvertisementRepository, ModerationPolicyRepository
 from schemas import Advertisement
 from settings import (
@@ -16,6 +20,7 @@ from settings import (
 
 _bulkheads: WeakKeyDictionary = WeakKeyDictionary()
 _bulkheads_lock = threading.Lock()
+logger = logging.getLogger(__name__)
 
 
 class ModelError(Exception):
@@ -129,3 +134,35 @@ class SimplePredictionService:
             if advertisement is None:
                 raise AdvertisementNotFoundError(item_id)
             return await predict_reserved(self._moderation, advertisement)
+
+
+class CachedSimplePredictionService:
+    """Use Redis for repeat predictions and fall back to the model on cache failure."""
+
+    def __init__(
+        self, prediction: SimplePredictionService,
+        cache: ModerationResultCache | None,
+    ) -> None:
+        self._prediction = prediction
+        self._cache = cache
+
+    async def predict_violation(self, item_id: int) -> bool:
+        if self._cache is not None:
+            try:
+                cached = await self._cache.get_prediction(item_id)
+                if cached is not None:
+                    CACHE_REQUESTS.labels("hit").inc()
+                    return cached
+                CACHE_REQUESTS.labels("miss").inc()
+            except RedisError:
+                logger.warning("Redis unavailable while reading prediction %s", item_id)
+                CACHE_REQUESTS.labels("error").inc()
+
+        result = await self._prediction.predict_violation(item_id)
+        if self._cache is not None:
+            try:
+                await self._cache.set_prediction(item_id, result)
+            except RedisError:
+                logger.warning("Redis unavailable while caching prediction %s", item_id)
+                CACHE_REQUESTS.labels("error").inc()
+        return result

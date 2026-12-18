@@ -38,3 +38,36 @@ def model_queue_timeout_s() -> float:
     if timeout < 0:
         raise ValueError("MODEL_QUEUE_TIMEOUT_S must be non-negative")
     return timeout
+
+
+def postgres_connection_options() -> dict[str, str | int]:
+    return {
+        "host": os.getenv("POSTGRES_HOST", "localhost"),
+        "port": int(os.getenv("POSTGRES_PORT", "5435")),
+        "database": os.getenv("POSTGRES_DB", "hw"),
+        "user": os.getenv("POSTGRES_USER", "postgres"),
+        "password": os.getenv("POSTGRES_PASSWORD", "postgres"),
+    }
+
+
+def redis_url() -> str:
+    return os.getenv("REDIS_URL", "redis://localhost:6379/0")
+
+
+def prediction_cache_ttl_s() -> int:
+    ttl = int(os.getenv("PREDICTION_CACHE_TTL_S", "300"))
+    if ttl <= 0:
+        raise ValueError("PREDICTION_CACHE_TTL_S must be positive")
+    return ttl
+
+
+def kafka_bootstrap_servers() -> str:
+    return os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+
+
+def worker_metrics_port() -> int:
+    return int(os.getenv("WORKER_METRICS_PORT", "8001"))
+
+
+def relay_metrics_port() -> int:
+    return int(os.getenv("RELAY_METRICS_PORT", "8002"))

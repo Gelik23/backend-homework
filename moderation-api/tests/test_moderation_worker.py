@@ -315,9 +315,11 @@ async def test_shutdown_finishes_current_message_and_commits(monkeypatch):
         getmany=AsyncMock(return_value={None: [message]}),
     )
     pool = SimpleNamespace(close=AsyncMock())
-    monkeypatch.setattr(worker, "AIOKafkaProducer", lambda **kwargs: producer)
-    monkeypatch.setattr(worker, "AIOKafkaConsumer", lambda *args, **kwargs: consumer)
-    monkeypatch.setattr(worker.asyncpg, "create_pool", AsyncMock(return_value=pool))
+    redis_client = SimpleNamespace(aclose=AsyncMock())
+    monkeypatch.setattr(worker, "create_producer", lambda: producer)
+    monkeypatch.setattr(worker, "create_moderation_consumer", lambda topic: consumer)
+    monkeypatch.setattr(worker, "create_worker_pool", AsyncMock(return_value=pool))
+    monkeypatch.setattr(worker, "create_redis_client", lambda: redis_client)
 
     async def finish_message(*args):
         shutdown.set()
@@ -331,3 +333,4 @@ async def test_shutdown_finishes_current_message_and_commits(monkeypatch):
     consumer.stop.assert_awaited_once()
     producer.stop.assert_awaited_once()
     pool.close.assert_awaited_once()
+    redis_client.aclose.assert_awaited_once()

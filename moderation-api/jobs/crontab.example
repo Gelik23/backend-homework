@@ -1,2 +1,4 @@
-*/5 * * * * cd /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api && /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api/.venv/bin/python -m jobs.moderation_monitor >> /tmp/moderation_monitor_cron.log 2>&1
-0 3 * * * cd /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api && /Users/angelinatitova/hse_homeworks/backend-homework/moderation-api/.venv/bin/python -m jobs.outbox_cleanup >> /tmp/moderation_outbox_cleanup_cron.log 2>&1
+# Replace this value with the absolute path to your moderation-api directory.
+PROJECT_DIR=/absolute/path/to/moderation-api
+*/5 * * * * cd "$PROJECT_DIR" && "$PROJECT_DIR/.venv/bin/python" -m jobs.moderation_monitor >> /tmp/moderation_monitor_cron.log 2>&1
+0 3 * * * cd "$PROJECT_DIR" && "$PROJECT_DIR/.venv/bin/python" -m jobs.outbox_cleanup >> /tmp/moderation_outbox_cleanup_cron.log 2>&1

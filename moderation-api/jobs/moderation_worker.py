@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import os
 import random
 import signal
 from collections.abc import Awaitable, Callable
@@ -10,18 +9,19 @@ from typing import Any
 from uuid import UUID
 
 import asyncpg
-import redis.asyncio as redis
-from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from aiokafka import AIOKafkaProducer
 from prometheus_client import start_http_server
 from redis.exceptions import RedisError
 
-from cache_storage import ModerationResultCache, redis_url
-from database import connection_options
+from cache_storage import ModerationResultCache, create_redis_client
+from clients.kafka import create_moderation_consumer, create_producer
+from database import create_worker_pool
 from logging_config import configure_logging
 from metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from repository import AdvertisementRepository
 from routers.predict import moderation_service
 from service import predict_with_timeout
+from settings import worker_metrics_port
 from trace_context import TRACE_ID, current_trace_id
 
 logger = logging.getLogger(__name__)
@@ -305,19 +305,13 @@ async def wait_for_shutdown(shutdown: asyncio.Event, timeout: float) -> None:
 
 async def run_worker(shutdown: asyncio.Event | None = None) -> None:
     shutdown = shutdown or asyncio.Event()
-    broker = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
-    pool = await asyncpg.create_pool(min_size=0, **connection_options())
-    redis_client = redis.Redis.from_url(
-        redis_url(), decode_responses=True, socket_connect_timeout=0.15, socket_timeout=0.15,
-    )
+    pool = await create_worker_pool()
+    redis_client = create_redis_client()
     cache = ModerationResultCache(redis_client)
     try:
         while not shutdown.is_set():
-            producer = AIOKafkaProducer(bootstrap_servers=broker)
-            consumer = AIOKafkaConsumer(
-                REQUEST_TOPIC, bootstrap_servers=broker, group_id="moderation-worker",
-                enable_auto_commit=False, auto_offset_reset="earliest",
-            )
+            producer = create_producer()
+            consumer = create_moderation_consumer(REQUEST_TOPIC)
             try:
                 await producer.start()
                 await consumer.start()
@@ -356,7 +350,7 @@ async def run_worker(shutdown: asyncio.Event | None = None) -> None:
 
 async def main() -> None:
     configure_logging("worker")
-    start_http_server(int(os.getenv("WORKER_METRICS_PORT", "8001")))
+    start_http_server(worker_metrics_port())
     shutdown = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
