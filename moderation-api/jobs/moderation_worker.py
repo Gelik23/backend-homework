@@ -20,7 +20,7 @@ from logging_config import configure_logging
 from metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from repository import AdvertisementRepository
 from routers.predict import moderation_service
-from service import predict_with_timeout
+from service import ModelError, predict_with_timeout
 from settings import worker_metrics_port
 from trace_context import TRACE_ID, current_trace_id
 
@@ -121,8 +121,10 @@ async def process_event(
             prediction = await predict_with_timeout(moderation_service, advertisement)
         except TimeoutError as exc:
             raise TemporaryModerationError("Prediction timed out") from exc
-        except Exception as exc:
+        except ModelError as exc:
             raise TemporaryModerationError(f"Prediction failed: {exc}") from exc
+        except Exception as exc:
+            raise PermanentModerationError(f"Prediction failed: {exc}") from exc
 
         async with pool.acquire() as connection:
             async with connection.transaction():

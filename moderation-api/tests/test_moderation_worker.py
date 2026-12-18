@@ -10,6 +10,7 @@ import pytest
 from jobs import moderation_worker as worker
 from repository import ModerationTaskRepository
 from routers.predict import moderation_service
+from service import ModelError
 
 pytestmark = pytest.mark.anyio
 
@@ -59,9 +60,10 @@ async def test_duplicate_event_predicts_once(connection, item_id, monkeypatch):
 
 
 @pytest.mark.integration
-async def test_temporary_twice_then_success(connection, item_id, monkeypatch):
+@pytest.mark.parametrize("error", [TimeoutError(), ModelError("temporary")])
+async def test_temporary_twice_then_success(connection, item_id, monkeypatch, error):
     task_id, message = await make_message(connection, item_id)
-    predictor = Mock(side_effect=[TimeoutError(), TimeoutError(), True])
+    predictor = Mock(side_effect=[error, error, True])
     monkeypatch.setattr(moderation_service, "predict_violation", predictor)
     sleep = AsyncMock()
     monkeypatch.setattr(worker.asyncio, "sleep", sleep)
@@ -73,6 +75,27 @@ async def test_temporary_twice_then_success(connection, item_id, monkeypatch):
     assert await connection.fetchval(
         "SELECT status FROM moderation_results WHERE id = $1", task_id,
     ) == "completed"
+
+
+@pytest.mark.integration
+async def test_unexpected_model_error_is_not_retried(connection, item_id, monkeypatch):
+    task_id, message = await make_message(connection, item_id)
+    predictor = Mock(side_effect=ValueError("invalid model input"))
+    monkeypatch.setattr(moderation_service, "predict_violation", predictor)
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+    producer = AsyncMock()
+
+    await worker.handle_message(message, producer, SingleConnectionPool(connection))
+
+    predictor.assert_called_once()
+    sleep.assert_not_awaited()
+    dlq = json.loads(producer.send_and_wait.call_args.args[1])
+    assert dlq["error_type"] == "PermanentModerationError"
+    assert dlq["attempts"] == 1
+    assert await connection.fetchval(
+        "SELECT status FROM moderation_results WHERE id = $1", task_id,
+    ) == "failed"
 
 
 @pytest.mark.integration

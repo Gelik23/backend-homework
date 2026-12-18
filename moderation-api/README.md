@@ -1,5 +1,7 @@
 # API модерации объявлений
 
+Итоговый проект: [Gelik23/backend-homework](https://github.com/Gelik23/backend-homework).
+
 ## Запуск итогового сервиса
 
 Нужны Python 3.12, Docker с Compose и свободные порты 5435, 6379,
@@ -51,8 +53,8 @@ pytest -m integration
 ```
 
 Изоляция unit-тестов проверена при остановленных PostgreSQL и Redis:
-`76 passed, 69 deselected`. После их запуска интеграционные тесты дали
-`69 passed, 76 deselected`. Интеграционным тестам нужны запущенные
+`76 passed, 71 deselected`. После их запуска интеграционные тесты дали
+`71 passed, 76 deselected`. Интеграционным тестам нужны запущенные
 PostgreSQL и Redis. Нагрузочный сценарий запускается командой
 `docker compose run --rm k6 run -e RATE=100 -e DURATION=20s /scripts/k6.js`;
 подробные результаты и настройки приведены в разделе ДЗ 6 ниже.
@@ -286,6 +288,10 @@ Relay берёт неопубликованные события через `FOR
 транзакционной записи результата либо после отправки в DLQ и записи ошибки.
 Повторные события пропускаются по `processed_events`. Параметры подключения
 по умолчанию: PostgreSQL `localhost:5435`, Kafka `localhost:9092`.
+Воркер повторяет только временные сбои PostgreSQL, таймаут модели и
+`ModelError` с exponential backoff и jitter. Ошибки формата сообщения,
+отсутствующее объявление и неожиданные ошибки модели сразу отправляются
+в DLQ; задача с известным `task_id` переводится в `failed`.
 
 `/predict` и `/simple_predict` пишут аудит через FastAPI `BackgroundTasks` в
 `logs/predictions.jsonl`. Если сервис перезапустится сразу после ответа,
