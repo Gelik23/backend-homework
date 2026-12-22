@@ -346,8 +346,10 @@ python -m jobs.outbox_cleanup
 
 Скрипт сразу завершится с сообщением `Outbox cleanup is already running` и
 ничего не удалит. После проверки снимите замок в первом терминале командой
-`SELECT pg_advisory_unlock(5570746319913697614);`. Автоматическая проверка
-этого же случая: `pytest -q tests/test_outbox_cleanup.py::test_cleanup_exits_immediately_if_another_session_holds_lock`.
+`SELECT pg_advisory_unlock(5570746319913697614);`. Автоматический тест
+запускает две копии `cleanup` на разных соединениях одновременно: первая
+удерживает lock, вторая немедленно выходит без удаления строк. Запуск:
+`pytest -q tests/test_outbox_cleanup.py::test_cleanup_exits_immediately_if_another_copy_holds_lock`.
 
 Воркер обрабатывает `SIGTERM` и `SIGINT`: после сигнала он заканчивает текущее
 сообщение, подтверждает offset, закрывает Kafka consumer и producer и выходит

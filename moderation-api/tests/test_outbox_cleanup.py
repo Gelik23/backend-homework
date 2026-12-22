@@ -1,10 +1,11 @@
+import asyncio
 import time
 from uuid import uuid4
 
 import pytest
 
 from database import connect_db
-from jobs.outbox_cleanup import LOCK_KEY, cleanup
+from jobs.outbox_cleanup import cleanup
 
 pytestmark = pytest.mark.anyio
 
@@ -44,13 +45,30 @@ async def test_cleanup_removes_only_old_published_and_processed_rows(connection)
 
 
 @pytest.mark.integration
-async def test_cleanup_exits_immediately_if_another_session_holds_lock(connection):
-    assert await connection.fetchval("SELECT pg_try_advisory_lock($1)", LOCK_KEY)
+async def test_cleanup_exits_immediately_if_another_copy_holds_lock(connection):
+    locked = asyncio.Event()
+    resume = asyncio.Event()
+
+    class PausedConnection:
+        def __getattr__(self, name):
+            return getattr(connection, name)
+
+        async def fetchval(self, query, *args):
+            result = await connection.fetchval(query, *args)
+            if query == "SELECT pg_try_advisory_lock($1)":
+                assert result is True
+                locked.set()
+                await resume.wait()
+            return result
+
+    first = asyncio.create_task(cleanup(PausedConnection()))
     other = await connect_db()
     try:
+        await asyncio.wait_for(locked.wait(), 1)
         started = time.monotonic()
         assert await cleanup(other) is None
         assert time.monotonic() - started < 1
     finally:
+        resume.set()
+        assert await first is not None
         await other.close()
-        await connection.execute("SELECT pg_advisory_unlock($1)", LOCK_KEY)
